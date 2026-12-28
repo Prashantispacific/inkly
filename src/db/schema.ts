@@ -11,9 +11,11 @@ export type ItemType =
 
 export type AnchorType = 'page' | 'pin' | 'text' | 'timestamp';
 export type NoteKind = 'note' | 'highlight' | 'bookmark';
+export type HighlightColor = 'amber' | 'green' | 'blue' | 'pink';
 
 export type ReaderTheme = 'kindle' | 'sepia' | 'oled';
 export type ReaderFont = 'serif' | 'sans' | 'mono';
+export type EpaperColorMode = 'smart' | 'crisp' | 'original';
 
 export interface LibraryItem {
   id: string;
@@ -21,6 +23,8 @@ export interface LibraryItem {
   author?: string;
   type: ItemType;
   fileUriOrUrl: string; // Storage key ("opfs:...", "blob:...", "cap:...") or YouTube URL
+  coverUri?: string; // Optional cached lightweight cover thumbnail URI
+  missingBinary?: boolean; // True when imported from metadata-only backup awaiting file relink
   mimeType?: string;
   fileSize?: number;
   tags: string[]; // Flat shelves (e.g., ["Hindi Lit", "Philosophy"])
@@ -49,12 +53,13 @@ export interface ReaderState {
   fontFamily: ReaderFont;
   fontSize: number; // px (reflowable docs)
   lineHeight: number;
-  columnWidthCh: number; // e.g., 48ch - 88ch
+  columnWidthCh: number; // e.g., 48ch - 96ch
   marginPx: number;
   contrast: number; // Slider for scanned PDFs/captures (1.0 - 2.2)
   epaperMode: 'canvas' | 'reflow'; // Per-PDF view mode override
   epaperFilter: boolean; // Toggle adaptive E-Paper ink enhancement
-  fitMode: 'width' | 'page'; // Fit page to width (best readability) or whole screen
+  epaperColorMode: EpaperColorMode; // Smart artwork preservation vs crisp B&W vs original
+  fitMode: 'width' | 'page'; // Fit page to width or whole screen
   canvasZoom: number; // Zoom multiplier for scanned PDFs/captures (0.75 - 2.0)
   splitSpread: boolean; // Double-page spread Left/Right splitter
   spreadSide: 'left' | 'right';
@@ -68,10 +73,15 @@ export interface ReaderState {
 export interface AnchorMeta {
   page?: number;
   spreadSide?: 'left' | 'right';
-  x?: number; // Normalized 0..1
+  x?: number; // Normalized 0..1 relative to uncropped page (or split half when spreadSide is set)
   y?: number; // Normalized 0..1
+  rect?: { x: number; y: number; w: number; h: number }; // Normalized 0..1 highlight box on canvas/capture
+  color?: HighlightColor;
   quote?: string;
+  prefix?: string;
+  suffix?: string;
   occurrenceIndex?: number;
+  scrollPercent?: number;
   startTime?: number;
 }
 
@@ -93,8 +103,14 @@ export interface StoredBlob {
   itemId: string;
   mimeType: string;
   size: number;
-  blob: Blob;
+  blob?: Blob;
+  bytes?: Uint8Array;
   createdAt: number;
+}
+
+export interface AppSetting {
+  key: string;
+  value: unknown;
 }
 
 export const DEFAULT_READER_STATE: Omit<ReaderState, 'itemId'> = {
@@ -107,11 +123,12 @@ export const DEFAULT_READER_STATE: Omit<ReaderState, 'itemId'> = {
   contrast: 1.35,
   epaperMode: 'canvas',
   epaperFilter: true,
+  epaperColorMode: 'smart',
   fitMode: 'width',
   canvasZoom: 1.0,
   splitSpread: false,
   spreadSide: 'left',
-  autoCrop: false,
+  autoCrop: true,
   playbackRate: 1.0,
   lockTouch: false,
   lockOrientation: 'none',
@@ -124,6 +141,7 @@ export class InklyDatabase extends Dexie {
   readerStates!: Table<ReaderState, string>;
   notes!: Table<Note, string>;
   blobs!: Table<StoredBlob, string>;
+  appSettings!: Table<AppSetting, string>;
 
   constructor() {
     super('inkly_db');
@@ -134,10 +152,21 @@ export class InklyDatabase extends Dexie {
       notes: 'id, itemId, [itemId+createdAt], anchorType, kind, createdAt',
       blobs: 'id, itemId, createdAt',
     });
+    this.version(2).stores({
+      items: 'id, type, *tags, lastOpenedAt, createdAt',
+      capturedPages: 'id, itemId, [itemId+orderIndex], createdAt',
+      readerStates: 'itemId',
+      notes: 'id, itemId, [itemId+createdAt], anchorType, kind, createdAt',
+      blobs: 'id, itemId, createdAt',
+      appSettings: 'key',
+    });
   }
 }
 
 export const db = new InklyDatabase();
+
+const readerStateCache = new Map<string, ReaderState>();
+const readerWriteQueue = new Map<string, Promise<ReaderState>>();
 
 export async function getOrCreateReaderState(
   itemId: string,
@@ -145,11 +174,13 @@ export async function getOrCreateReaderState(
 ): Promise<ReaderState> {
   const existing = await db.readerStates.get(itemId);
   if (existing) {
-    return {
+    const merged: ReaderState = {
       ...DEFAULT_READER_STATE,
       ...existing,
       itemId,
     };
+    readerStateCache.set(itemId, merged);
+    return merged;
   }
   const created: ReaderState = {
     itemId,
@@ -157,15 +188,45 @@ export async function getOrCreateReaderState(
     ...overrides,
   };
   await db.readerStates.put(created);
+  readerStateCache.set(itemId, created);
   return created;
 }
 
-export async function updateReaderState(
+export function updateReaderState(
   itemId: string,
   patch: Partial<ReaderState>
 ): Promise<ReaderState> {
-  const current = await getOrCreateReaderState(itemId);
-  const next: ReaderState = { ...current, ...patch, itemId };
-  await db.readerStates.put(next);
-  return next;
+  const prevChain = readerWriteQueue.get(itemId) ?? Promise.resolve(undefined as unknown as ReaderState);
+  const run = prevChain
+    .catch(() => undefined as unknown as ReaderState)
+    .then(async () => {
+      const current = readerStateCache.get(itemId) ?? (await getOrCreateReaderState(itemId));
+      const next: ReaderState = { ...current, ...patch, itemId };
+      readerStateCache.set(itemId, next);
+      await db.readerStates.put(next);
+      return next;
+    });
+  readerWriteQueue.set(itemId, run);
+  return run;
+}
+
+export async function syncAllReaderThemes(theme: ReaderTheme): Promise<void> {
+  const states = await db.readerStates.toArray();
+  if (states.length === 0) return;
+  const updated = states.map((s) => {
+    const next = { ...s, theme };
+    readerStateCache.set(s.itemId, next);
+    return next;
+  });
+  await db.readerStates.bulkPut(updated);
+}
+
+export async function getAppSetting<T>(key: string, fallback: T): Promise<T> {
+  const row = await db.appSettings.get(key);
+  if (!row || row.value === undefined) return fallback;
+  return row.value as T;
+}
+
+export async function setAppSetting<T>(key: string, value: T): Promise<void> {
+  await db.appSettings.put({ key, value });
 }

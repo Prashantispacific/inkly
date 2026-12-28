@@ -1,4 +1,4 @@
-const CACHE_NAME = 'inkly-shell-v2';
+const CACHE_NAME = 'inkly-shell-v4';
 const SHELL_ASSETS = ['/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -38,18 +38,17 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Never fall back to index.html for JS/CSS/PDF assets; return proper network error if offline & uncached
   event.respondWith(
     caches.match(event.request).then((cached) => {
       if (cached) return cached;
-      return fetch(event.request)
-        .then((response) => {
-          if (response && response.status === 200 && response.type === 'basic') {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-          }
-          return response;
-        })
-        .catch(() => caches.match('/index.html'));
+      return fetch(event.request).then((response) => {
+        if (response && response.status === 200 && response.type === 'basic') {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+        }
+        return response;
+      });
     })
   );
 });

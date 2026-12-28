@@ -46,11 +46,14 @@ export function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
 
+/**
+ * Produces a filesystem-safe filename stem while preserving Unicode letters and numbers.
+ */
 export function slugifyFilename(name: string): string {
-  return (
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'inkly-notes'
-  );
+  const normalized = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  return normalized.slice(0, 80) || 'inkly-notes';
 }

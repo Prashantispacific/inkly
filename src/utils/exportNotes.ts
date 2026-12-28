@@ -1,10 +1,22 @@
 import { db, type LibraryItem, type Note } from '../db/schema';
 import { formatSeconds, slugifyFilename } from './formatters';
+import { exportLibraryMetadataBackup } from '../services/backupService';
+import { triggerExportDownload } from '../services/storageService';
+
+export { exportLibraryMetadataBackup };
 
 function sortNotesForItem(notes: Note[]): Note[] {
   return [...notes].sort((a, b) => {
-    const numA = typeof a.anchorValue === 'number' ? a.anchorValue : a.anchorMeta?.page ?? a.anchorMeta?.startTime ?? 0;
-    const numB = typeof b.anchorValue === 'number' ? b.anchorValue : b.anchorMeta?.page ?? b.anchorMeta?.startTime ?? 0;
+    const numA =
+      a.anchorMeta?.page ??
+      a.anchorMeta?.startTime ??
+      a.anchorMeta?.scrollPercent ??
+      (typeof a.anchorValue === 'number' ? a.anchorValue : 0);
+    const numB =
+      b.anchorMeta?.page ??
+      b.anchorMeta?.startTime ??
+      b.anchorMeta?.scrollPercent ??
+      (typeof b.anchorValue === 'number' ? b.anchorValue : 0);
     if (numA !== numB) return numA - numB;
     return a.createdAt - b.createdAt;
   });
@@ -60,16 +72,13 @@ export function buildItemNotesMarkdown(item: LibraryItem, notes: Note[]): string
   return lines.join('\n');
 }
 
-export function downloadTextFile(filename: string, content: string, mime = 'text/markdown;charset=utf-8'): void {
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mime = 'text/markdown;charset=utf-8'
+): void {
   const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerExportDownload(filename, blob).catch(() => undefined);
 }
 
 export async function exportItemNotesAsMarkdown(itemId: string): Promise<void> {
@@ -105,26 +114,4 @@ export async function exportAllNotesAsMarkdown(): Promise<void> {
   }
 
   downloadTextFile(`inkly-all-notes-${new Date().toISOString().slice(0, 10)}.md`, sections.join('\n'));
-}
-
-export async function exportLibraryMetadataBackup(): Promise<void> {
-  const [items, notes, readerStates, capturedPages] = await Promise.all([
-    db.items.toArray(),
-    db.notes.toArray(),
-    db.readerStates.toArray(),
-    db.capturedPages.toArray(),
-  ]);
-  const payload = {
-    version: 1,
-    exportedAt: Date.now(),
-    items,
-    notes,
-    readerStates,
-    capturedPages,
-  };
-  downloadTextFile(
-    `inkly-backup-${new Date().toISOString().slice(0, 10)}.inkly.json`,
-    JSON.stringify(payload, null, 2),
-    'application/json'
-  );
 }

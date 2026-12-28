@@ -1,20 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  Bookmark,
-  ChevronLeft,
-  ChevronRight,
-  Lock,
-  MapPin,
-  Maximize2,
-  MessageSquare,
-  Minus,
-  Plus,
-  Settings2,
-  SlidersHorizontal,
-  Sparkles,
-  Unlock,
-} from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Sparkles } from 'lucide-react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   db,
@@ -22,107 +7,126 @@ import {
   getOrCreateReaderState,
   updateReaderState,
   type CapturedPage,
+  type HighlightColor,
   type LibraryItem,
   type Note,
   type ReaderState,
   type ReaderTheme,
 } from '../../db/schema';
 import {
+  buildTextSelectionAnchorMeta,
+  HIGHLIGHT_COLORS,
+  renderSafeMarkdown,
+  type DocTocEntry,
+} from '../../engines/docEngine';
+import { PdfPageCache } from '../../engines/pdfCache';
+import {
   detectPdfProfile,
   detectRepeatingHeadersFooters,
-  extractSmartReflowBlocks,
+  extractPdfOutline,
+  extractSmartReflow,
   loadPdfDocument,
-  renderPdfPageCanvas,
+  type PdfTocEntry,
   type ReflowBlock,
 } from '../../engines/pdfEngine';
-import { processCanvasPipeline } from '../../engines/epaperCanvas';
-import { buildSandboxedHtmlDoc, renderSafeMarkdown } from '../../engines/docEngine';
+import { useReaderLocks } from '../../hooks/useReaderLocks';
 import {
-  createObjectUrlForUri,
   readBinaryArrayBuffer,
   readBinaryText,
+  saveCanvasCoverThumbnail,
 } from '../../services/storageService';
-import { useReaderLocks } from '../../hooks/useReaderLocks';
 import { clamp, createId } from '../../utils/formatters';
 import { NoteSheet, type PendingNoteAnchor } from '../notes/NoteSheet';
+import { HtmlSandboxViewport } from './HtmlSandboxViewport';
+import { PdfCanvasViewport } from './PdfCanvasViewport';
+import { ReaderFooter } from './ReaderFooter';
+import { ReaderHeader } from './ReaderHeader';
 import { ReaderSettingsSheet } from './ReaderSettingsSheet';
+import { ReaderTocSearchSheet } from './ReaderTocSearchSheet';
+import { ReflowViewport } from './ReflowViewport';
 
 interface ReaderShellProps {
   item: LibraryItem;
   notes: Note[];
+  defaultTheme?: ReaderTheme;
   initialPage?: number;
   initialFocusNoteId?: string | null;
+  miniPlayerActive?: boolean;
+  onDeleteNote?: (note: Note) => Promise<void> | void;
   onBack: () => void;
 }
 
-const THEME_SURFACE: Record<ReaderTheme, string> = {
-  kindle: 'bg-[#F4F1EA] text-[#222222]',
-  sepia: 'bg-[#EDE3D2] text-[#2B2318]',
-  oled: 'bg-[#000000] text-[#E5E1D8]',
-};
-
-const THEME_CHROME: Record<ReaderTheme, string> = {
-  kindle: 'bg-[#F4F1EA]/95 border-[#DDD7CB] text-[#222222]',
-  sepia: 'bg-[#EDE3D2]/95 border-[#D7CBB6] text-[#2B2318]',
-  oled: 'bg-[#0B0B0B]/95 border-[#262626] text-[#E5E1D8]',
-};
+interface TextSelectionDraft {
+  quote: string;
+  prefix?: string;
+  suffix?: string;
+  occurrenceIndex: number;
+}
 
 export function ReaderShell({
   item,
   notes,
+  defaultTheme,
   initialPage,
   initialFocusNoteId,
+  miniPlayerActive = false,
+  onDeleteNote,
   onBack,
 }: ReaderShellProps) {
   const [readerState, setReaderState] = useState<ReaderState>({
     ...DEFAULT_READER_STATE,
+    ...(defaultTheme ? { theme: defaultTheme } : {}),
     itemId: item.id,
   });
+  const dirtyKeysRef = useRef<Set<keyof ReaderState>>(new Set());
   const [chromeVisible, setChromeVisible] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [noteSheetOpen, setNoteSheetOpen] = useState(Boolean(initialFocusNoteId));
+  const [tocSearchOpen, setTocSearchOpen] = useState(false);
+  const [tocSearchTab, setTocSearchTab] = useState<'toc' | 'search'>('toc');
   const [pendingAnchor, setPendingAnchor] = useState<PendingNoteAnchor | null>(null);
   const [focusedNoteId, setFocusedNoteId] = useState<string | null>(initialFocusNoteId ?? null);
+  const [scrollToElementId, setScrollToElementId] = useState<string | null>(null);
   const [pinDropMode, setPinDropMode] = useState(false);
+  const [highlightPenMode, setHighlightPenMode] = useState(false);
+  const [activeHighlightColor, setActiveHighlightColor] = useState<HighlightColor>('amber');
   const [scrubberOpen, setScrubberOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Document-specific state
+  const toastTimerRef = useRef<number | null>(null);
+  const coverSavedRef = useRef(false);
+  const docReadyForProgressRef = useRef(false);
+  const justClearedSelectionRef = useRef(false);
+
   const [currentPage, setCurrentPage] = useState<number>(
     Math.max(1, initialPage ?? item.lastUnit ?? 1)
   );
   const [totalPages, setTotalPages] = useState<number>(Math.max(1, item.totalUnits ?? 1));
-  const [pageJumpOpen, setPageJumpOpen] = useState(false);
-  const [pageJumpDraft, setPageJumpDraft] = useState('');
   const [loadingDoc, setLoadingDoc] = useState(true);
-  const [renderingPage, setRenderingPage] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
 
   // PDF state
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
+  const pageCacheRef = useRef<PdfPageCache>(new PdfPageCache());
+  const [pdfVersion, setPdfVersion] = useState(0);
   const [repeatingHeaders, setRepeatingHeaders] = useState<Set<string>>(new Set());
+  const [pdfToc, setPdfToc] = useState<PdfTocEntry[]>([]);
   const [reflowBlocks, setReflowBlocks] = useState<ReflowBlock[]>([]);
-  const canvasHostRef = useRef<HTMLCanvasElement | null>(null);
+  const [reflowBrokenUnicode, setReflowBrokenUnicode] = useState(false);
 
-  // Book-capture state
+  // Book capture state
   const [capturedPages, setCapturedPages] = useState<CapturedPage[]>([]);
 
   // Markdown / HTML state
   const [docText, setDocText] = useState<string>('');
+  const [docToc, setDocToc] = useState<DocTocEntry[]>([]);
   const [scrollProgress, setScrollProgress] = useState<number>(item.progress || 0);
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [selectedDraft, setSelectedDraft] = useState<TextSelectionDraft | null>(null);
 
-  // Selection highlight pill
-  const [selectedSnippet, setSelectedSnippet] = useState<string | null>(null);
-
-  // Long-press spatial pin tracking (with jitter tolerance)
-  const longPressTimerRef = useRef<number | null>(null);
-  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
-  const longPressTriggeredRef = useRef(false);
-  const pageSurfaceRef = useRef<HTMLDivElement | null>(null);
-
-  // Swipe gesture tracking
+  // Swipe & double-tap tracking
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const multiTouchSuppressUntilRef = useRef<number>(0);
+  const centerTapTimerRef = useRef<number | null>(null);
 
   const { wakeActive } = useReaderLocks({
     keepAwake: readerState.keepAwake,
@@ -131,40 +135,99 @@ export function ReaderShell({
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 2000);
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2000);
   }, []);
 
-  // Load saved per-item ReaderState
   useEffect(() => {
-    getOrCreateReaderState(item.id).then((st) => setReaderState(st));
-  }, [item.id]);
+    return () => {
+      if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+      if (centerTapTimerRef.current !== null) clearTimeout(centerTapTimerRef.current);
+    };
+  }, []);
 
-  // Sync initialPage if jumped externally
+  useLayoutEffect(() => {
+    document.documentElement.setAttribute('data-inkly-theme', readerState.theme);
+  }, [readerState.theme]);
+
+  useEffect(() => {
+    let active = true;
+    dirtyKeysRef.current.clear();
+    getOrCreateReaderState(
+      item.id,
+      defaultTheme ? { theme: defaultTheme } : undefined
+    ).then((st) => {
+      if (!active) return;
+      setReaderState((prev) => {
+        if (dirtyKeysRef.current.size === 0) return st;
+        const merged: ReaderState = { ...st };
+        for (const k of dirtyKeysRef.current) {
+          (merged as unknown as Record<string, unknown>)[k] = prev[k];
+        }
+        return merged;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [item.id, defaultTheme]);
+
   useEffect(() => {
     if (initialPage !== undefined && initialPage > 0) {
       setCurrentPage(initialPage);
     }
   }, [initialPage]);
 
+  useEffect(() => {
+    if (initialFocusNoteId) {
+      setFocusedNoteId(initialFocusNoteId);
+    }
+  }, [initialFocusNoteId]);
+
   const patchState = useCallback(
     async (patch: Partial<ReaderState>) => {
+      for (const k of Object.keys(patch) as Array<keyof ReaderState>) {
+        dirtyKeysRef.current.add(k);
+      }
+      if (patch.theme) {
+        document.documentElement.setAttribute('data-inkly-theme', patch.theme);
+      }
       setReaderState((prev) => ({ ...prev, ...patch }));
       await updateReaderState(item.id, patch);
     },
     [item.id]
   );
 
+  const cycleTheme = useCallback(() => {
+    const order: ReaderTheme[] = ['kindle', 'sepia', 'oled'];
+    const idx = order.indexOf(readerState.theme);
+    const next = order[(idx + 1) % order.length];
+    patchState({ theme: next });
+    showToast(next === 'kindle' ? 'E-Paper' : next === 'sepia' ? 'Sepia' : 'OLED Night');
+  }, [readerState.theme, patchState, showToast]);
+
   // Load primary document source
   useEffect(() => {
     let cancelled = false;
     setLoadingDoc(true);
     setDocError(null);
+    docReadyForProgressRef.current = false;
+    coverSavedRef.current = Boolean(item.coverUri);
+    pageCacheRef.current.clear();
 
     const load = async () => {
       try {
         if (item.type === 'md' || item.type === 'html') {
           const text = await readBinaryText(item.fileUriOrUrl);
           if (cancelled) return;
+          if (!text && item.missingBinary) {
+            throw new Error('Document file is missing. Use Relink File on the Library Shelf.');
+          }
           setDocText(text);
           setTotalPages(1);
           setLoadingDoc(false);
@@ -177,15 +240,22 @@ export function ReaderShell({
             .equals(item.id)
             .sortBy('orderIndex');
           if (cancelled) return;
+          if (rows.length === 0) {
+            throw new Error('No captured pages found for this book.');
+          }
           setCapturedPages(rows);
-          setTotalPages(Math.max(1, rows.length));
+          setTotalPages(rows.length);
+          setCurrentPage((p) => clamp(p, 1, rows.length));
+          docReadyForProgressRef.current = true;
           setLoadingDoc(false);
           return;
         }
 
         if (item.type === 'pdf') {
           const buffer = await readBinaryArrayBuffer(item.fileUriOrUrl);
-          if (!buffer) throw new Error('PDF binary not found in local storage.');
+          if (!buffer) {
+            throw new Error('PDF binary not found in local storage. Relink the file from the Shelf.');
+          }
           const pdf = await loadPdfDocument(buffer);
           if (cancelled) {
             pdf.destroy();
@@ -193,6 +263,8 @@ export function ReaderShell({
           }
           pdfDocRef.current = pdf;
           setTotalPages(pdf.numPages);
+          setCurrentPage((p) => clamp(p, 1, pdf.numPages));
+          setPdfVersion((v) => v + 1);
 
           if (item.isScanned === undefined) {
             const profile = await detectPdfProfile(pdf);
@@ -207,9 +279,16 @@ export function ReaderShell({
             await db.items.update(item.id, { totalUnits: pdf.numPages });
           }
 
-          const headers = await detectRepeatingHeadersFooters(pdf);
-          if (!cancelled) setRepeatingHeaders(headers);
-          setLoadingDoc(false);
+          const [headers, outline] = await Promise.all([
+            detectRepeatingHeadersFooters(pdf),
+            extractPdfOutline(pdf),
+          ]);
+          if (!cancelled) {
+            setRepeatingHeaders(headers);
+            setPdfToc(outline);
+            docReadyForProgressRef.current = true;
+            setLoadingDoc(false);
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -223,6 +302,7 @@ export function ReaderShell({
 
     return () => {
       cancelled = true;
+      pageCacheRef.current.clear();
       if (pdfDocRef.current) {
         pdfDocRef.current.destroy();
         pdfDocRef.current = null;
@@ -231,128 +311,34 @@ export function ReaderShell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.id, item.fileUriOrUrl, item.type]);
 
-  // Render active page for PDF or Book Capture with AbortController cancellation
+  // Extract Smart Reflow blocks when in PDF Reflow mode
   useEffect(() => {
-    if (loadingDoc) return;
-    const abortController = new AbortController();
-
-    const renderPage = async () => {
-      setRenderingPage(true);
-      try {
-        if (item.type === 'pdf' && pdfDocRef.current) {
-          const safePage = clamp(currentPage, 1, pdfDocRef.current.numPages);
-          if (readerState.epaperMode === 'reflow') {
-            const blocks = await extractSmartReflowBlocks(
-              pdfDocRef.current,
-              safePage,
-              repeatingHeaders
-            );
-            if (!abortController.signal.aborted) {
-              setReflowBlocks(blocks);
-            }
-            return;
-          }
-
-          const rawCanvas = await renderPdfPageCanvas(
-            pdfDocRef.current,
-            safePage,
-            1500,
-            abortController.signal
-          );
-          if (abortController.signal.aborted) return;
-
-          const processed = processCanvasPipeline(rawCanvas, {
-            theme: readerState.theme,
-            contrast: readerState.contrast,
-            epaperFilter: readerState.epaperFilter,
-            autoCrop: readerState.autoCrop,
-            splitSpread: readerState.splitSpread,
-            spreadSide: readerState.spreadSide,
-          });
-
-          const host = canvasHostRef.current;
-          if (host && !abortController.signal.aborted) {
-            host.width = processed.width;
-            host.height = processed.height;
-            const ctx = host.getContext('2d');
-            ctx?.drawImage(processed, 0, 0);
-          }
-        }
-
-        if (item.type === 'book-capture' && capturedPages.length > 0) {
-          const idx = clamp(currentPage - 1, 0, capturedPages.length - 1);
-          const pageRow = capturedPages[idx];
-          const url = await createObjectUrlForUri(pageRow.imageUri);
-          if (!url || abortController.signal.aborted) {
-            if (url) URL.revokeObjectURL(url);
-            return;
-          }
-
-          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-            const el = new Image();
-            el.onload = () => resolve(el);
-            el.onerror = () => reject(new Error('Failed to load captured page'));
-            el.src = url;
-          });
-          URL.revokeObjectURL(url);
-          if (abortController.signal.aborted) return;
-
-          const raw = document.createElement('canvas');
-          raw.width = img.naturalWidth;
-          raw.height = img.naturalHeight;
-          const rctx = raw.getContext('2d', { willReadFrequently: true });
-          rctx?.drawImage(img, 0, 0);
-
-          const processed = processCanvasPipeline(raw, {
-            theme: readerState.theme,
-            contrast: readerState.contrast,
-            epaperFilter: readerState.epaperFilter,
-            autoCrop: readerState.autoCrop,
-            splitSpread: readerState.splitSpread,
-            spreadSide: readerState.spreadSide,
-          });
-
-          const host = canvasHostRef.current;
-          if (host && !abortController.signal.aborted) {
-            host.width = processed.width;
-            host.height = processed.height;
-            const ctx = host.getContext('2d');
-            ctx?.drawImage(processed, 0, 0);
-          }
-        }
-      } catch (err) {
-        if ((err as { name?: string })?.name !== 'AbortError' && (err as { name?: string })?.name !== 'RenderingCancelledException') {
-          console.error('Page render error:', err);
-        }
-      } finally {
-        if (!abortController.signal.aborted) {
-          setRenderingPage(false);
-        }
+    if (loadingDoc || item.type !== 'pdf' || readerState.epaperMode !== 'reflow' || !pdfDocRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const safePage = clamp(currentPage, 1, pdfDocRef.current.numPages);
+    const cached = pageCacheRef.current.getReflowPage(item.id, safePage);
+    if (cached) {
+      setReflowBlocks(cached.blocks);
+      setReflowBrokenUnicode(cached.hasBrokenUnicode);
+      return;
+    }
+    extractSmartReflow(pdfDocRef.current, safePage, repeatingHeaders).then((res) => {
+      if (!cancelled) {
+        pageCacheRef.current.setReflowPage(item.id, safePage, res);
+        setReflowBlocks(res.blocks);
+        setReflowBrokenUnicode(res.hasBrokenUnicode);
       }
-    };
-
-    renderPage();
-
+    });
     return () => {
-      abortController.abort();
+      cancelled = true;
     };
-  }, [
-    loadingDoc,
-    item.type,
-    currentPage,
-    capturedPages,
-    repeatingHeaders,
-    readerState.epaperMode,
-    readerState.theme,
-    readerState.contrast,
-    readerState.epaperFilter,
-    readerState.autoCrop,
-    readerState.splitSpread,
-    readerState.spreadSide,
-  ]);
+  }, [loadingDoc, item.id, item.type, readerState.epaperMode, currentPage, repeatingHeaders, pdfVersion]);
 
-  // Save reading progress whenever page/scroll changes
+  // Save reading progress once document is loaded and initial scroll restoration has settled
   useEffect(() => {
+    if (loadingDoc || !docReadyForProgressRef.current) return;
     if (item.type === 'pdf' || item.type === 'book-capture') {
       const pct = totalPages > 0 ? clamp(currentPage / totalPages, 0, 1) : 0;
       db.items
@@ -371,7 +357,7 @@ export function ReaderShell({
         })
         .catch(() => undefined);
     }
-  }, [item.id, item.type, currentPage, totalPages, scrollProgress]);
+  }, [loadingDoc, item.id, item.type, currentPage, totalPages, scrollProgress]);
 
   const turnPage = useCallback(
     (delta: number) => {
@@ -414,56 +400,84 @@ export function ReaderShell({
   );
 
   // Desktop keyboard shortcuts
+  const handleShortcutKey = useCallback(
+    (key: string) => {
+      if (key === 'Escape') {
+        setSettingsOpen(false);
+        setNoteSheetOpen(false);
+        setTocSearchOpen(false);
+        setPinDropMode(false);
+        setHighlightPenMode(false);
+        setScrubberOpen(false);
+        setSelectedDraft(null);
+      } else if (!readerState.lockTouch && (key === 'ArrowRight' || key === 'j')) {
+        turnPage(1);
+      } else if (!readerState.lockTouch && (key === 'ArrowLeft' || key === 'k')) {
+        turnPage(-1);
+      } else if (key === 'n') {
+        setPendingAnchor(null);
+        setNoteSheetOpen(true);
+      }
+    },
+    [readerState.lockTouch, turnPage]
+  );
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
-
-      if (e.key === 'Escape') {
-        setSettingsOpen(false);
-        setNoteSheetOpen(false);
-        setPinDropMode(false);
-        setScrubberOpen(false);
-        setSelectedSnippet(null);
-      } else if (!readerState.lockTouch && (e.key === 'ArrowRight' || e.key === 'j')) {
-        turnPage(1);
-      } else if (!readerState.lockTouch && (e.key === 'ArrowLeft' || e.key === 'k')) {
-        turnPage(-1);
-      } else if (e.key === 'n') {
-        setPendingAnchor(null);
-        setNoteSheetOpen(true);
-      }
+      handleShortcutKey(e.key);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [readerState.lockTouch, turnPage]);
+  }, [handleShortcutKey]);
 
-  // Live selection detection for Highlight-to-Note across .md and Reflow PDF
+  // Live selection detection for Markdown, PDF Smart Reflow, and PDF TextLayer
   useEffect(() => {
     const checkSelection = () => {
-      const sel = window.getSelection()?.toString().trim() || '';
-      if (sel.length >= 2) {
-        setSelectedSnippet(sel.slice(0, 280));
+      const selObj = window.getSelection();
+      const sel = selObj?.toString().trim() || '';
+      const hostEl = selObj?.anchorNode?.parentElement?.closest('article, .inkly-pdf-textlayer');
+      if (sel.length >= 2 && hostEl) {
+        const quote = sel.slice(0, 280);
+        const containerText = hostEl.textContent || '';
+        const meta = buildTextSelectionAnchorMeta(containerText, quote);
+        setSelectedDraft({ quote, ...meta });
       } else {
-        setSelectedSnippet(null);
+        setSelectedDraft(null);
       }
     };
 
+    let selTimer: number | null = null;
+    const onSelectionChange = () => {
+      if (selTimer !== null) clearTimeout(selTimer);
+      selTimer = window.setTimeout(checkSelection, 140);
+    };
+    const onMouseDown = () => {
+      const existing = window.getSelection()?.toString().trim();
+      justClearedSelectionRef.current = Boolean(existing && existing.length >= 2);
+    };
     const onMouseUp = () => setTimeout(checkSelection, 30);
     const onTouchEnd = () => setTimeout(checkSelection, 120);
 
+    document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('mousedown', onMouseDown);
     document.addEventListener('mouseup', onMouseUp);
     document.addEventListener('touchend', onTouchEnd);
     return () => {
+      if (selTimer !== null) clearTimeout(selTimer);
+      document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('mousedown', onMouseDown);
       document.removeEventListener('mouseup', onMouseUp);
       document.removeEventListener('touchend', onTouchEnd);
     };
   }, []);
 
-  // Track window scroll for Markdown reading progress
+  // Track window scroll for Markdown progress
   useEffect(() => {
     if (item.type !== 'md') return;
     const onScroll = () => {
+      if (!docReadyForProgressRef.current) return;
       const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
       if (maxScroll > 20) {
         setScrollProgress(clamp(window.scrollY / maxScroll, 0, 1));
@@ -473,8 +487,21 @@ export function ReaderShell({
     return () => window.removeEventListener('scroll', onScroll);
   }, [item.type]);
 
-  // Quick Bookmark
-  const dropQuickBookmark = async () => {
+  const existingPageBookmark = useMemo(() => {
+    return notes.find(
+      (n) =>
+        n.kind === 'bookmark' &&
+        (n.anchorMeta?.page ?? Number(n.anchorValue)) === currentPage
+    );
+  }, [notes, currentPage]);
+
+  const toggleQuickBookmark = async () => {
+    if (existingPageBookmark && (item.type === 'pdf' || item.type === 'book-capture')) {
+      await db.notes.delete(existingPageBookmark.id);
+      showToast(`Removed bookmark p. ${currentPage}`);
+      return;
+    }
+
     const now = Date.now();
     const label =
       item.type === 'md' || item.type === 'html'
@@ -486,7 +513,10 @@ export function ReaderShell({
       kind: 'bookmark',
       anchorType: 'page',
       anchorValue: currentPage,
-      anchorMeta: { page: currentPage },
+      anchorMeta: {
+        page: currentPage,
+        scrollPercent: item.type === 'md' || item.type === 'html' ? scrollProgress : undefined,
+      },
       contextLabel: label,
       content: `Bookmarked at ${label}`,
       createdAt: now,
@@ -505,7 +535,11 @@ export function ReaderShell({
 
   const adjustSize = (delta: number) => {
     if (isCanvasMode) {
-      const nextZoom = clamp(Number(((readerState.canvasZoom || 1) + delta * 0.15).toFixed(2)), 0.75, 2.0);
+      const nextZoom = clamp(
+        Number(((readerState.canvasZoom || 1) + delta * 0.15).toFixed(2)),
+        0.75,
+        3.0
+      );
       patchState({ canvasZoom: nextZoom });
       showToast(`Zoom ${Math.round(nextZoom * 100)}%`);
     } else {
@@ -515,147 +549,113 @@ export function ReaderShell({
     }
   };
 
-  const placePinAtClientCoords = (clientX: number, clientY: number) => {
-    const rect = pageSurfaceRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const nx = clamp((clientX - rect.left) / Math.max(1, rect.width), 0.03, 0.97);
-    const ny = clamp((clientY - rect.top) / Math.max(1, rect.height), 0.03, 0.97);
-    setPinDropMode(false);
-    setPendingAnchor({
-      kind: 'note',
-      anchorType: 'pin',
-      anchorValue: `${nx.toFixed(3)},${ny.toFixed(3)}`,
-      anchorMeta: {
-        page: currentPage,
-        spreadSide: readerState.splitSpread ? readerState.spreadSide : undefined,
-        x: nx,
-        y: ny,
-      },
-      contextLabel: `Pin · p. ${currentPage}`,
-    });
-    setNoteSheetOpen(true);
-  };
-
-  // Spatial Pin Long-Press Handlers (with 12px finger/trackpad jitter tolerance)
-  const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isCanvasMode || readerState.lockTouch || pinDropMode) return;
-    longPressTriggeredRef.current = false;
-    const clientX = e.clientX;
-    const clientY = e.clientY;
-    longPressOriginRef.current = { x: clientX, y: clientY };
-
-    longPressTimerRef.current = window.setTimeout(() => {
-      longPressTriggeredRef.current = true;
-      placePinAtClientCoords(clientX, clientY);
-    }, 450);
-  };
-
-  const handleSurfacePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!longPressOriginRef.current || longPressTimerRef.current === null) return;
-    const dist = Math.hypot(
-      e.clientX - longPressOriginRef.current.x,
-      e.clientY - longPressOriginRef.current.y
-    );
-    if (dist > 12) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-      longPressOriginRef.current = null;
-    }
-  };
-
-  const cancelLongPress = () => {
-    if (longPressTimerRef.current !== null) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-    longPressOriginRef.current = null;
-  };
-
-  // Clean Edge Tap Zones + Pin Drop Click
   const handleReaderClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (longPressTriggeredRef.current) {
-      longPressTriggeredRef.current = false;
+    if (justClearedSelectionRef.current) {
+      justClearedSelectionRef.current = false;
       return;
     }
-
     const sel = window.getSelection()?.toString().trim();
     if (sel) return;
 
     const target = e.target as HTMLElement;
-    if (target.closest('button, a, input, textarea, select, [data-pin-dot="true"], [data-no-tap="true"]')) {
+    if (
+      target.closest('button, a, input, textarea, select, [data-pin-dot="true"], [data-no-tap="true"], mark.inkly-highlight')
+    ) {
       return;
     }
 
-    if (pinDropMode && isCanvasMode) {
-      const surface = pageSurfaceRef.current;
-      if (surface && surface.contains(target)) {
-        placePinAtClientCoords(e.clientX, e.clientY);
+    if (readerState.lockTouch || pinDropMode) return;
+
+    const scheduleChromeToggle = () => {
+      if (e.detail >= 2) {
+        if (centerTapTimerRef.current !== null) {
+          clearTimeout(centerTapTimerRef.current);
+          centerTapTimerRef.current = null;
+        }
         return;
       }
-    }
+      if (centerTapTimerRef.current !== null) {
+        clearTimeout(centerTapTimerRef.current);
+      }
+      centerTapTimerRef.current = window.setTimeout(() => {
+        centerTapTimerRef.current = null;
+        setChromeVisible((v) => {
+          if (v) setScrubberOpen(false);
+          return !v;
+        });
+      }, 220);
+    };
 
-    if (readerState.lockTouch) return;
+    if (isCanvasMode && (readerState.canvasZoom || 1) > 1.02) {
+      // Avoid surprising page turns while panning a zoomed canvas; center tap toggles chrome
+      scheduleChromeToggle();
+      return;
+    }
 
     const w = window.innerWidth;
     const xRatio = e.clientX / Math.max(1, w);
-
-    // Clean Left 24% / Right 24% page turns, Center 52% toggles chrome
     if (xRatio < 0.24) {
+      if (centerTapTimerRef.current !== null) {
+        clearTimeout(centerTapTimerRef.current);
+        centerTapTimerRef.current = null;
+      }
       turnPage(-1);
     } else if (xRatio > 0.76) {
+      if (centerTapTimerRef.current !== null) {
+        clearTimeout(centerTapTimerRef.current);
+        centerTapTimerRef.current = null;
+      }
       turnPage(1);
     } else {
-      setChromeVisible((v) => !v);
+      scheduleChromeToggle();
     }
   };
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length > 1) {
+      swipeStartRef.current = null;
+      multiTouchSuppressUntilRef.current = Date.now() + 350;
+      return;
+    }
     if (readerState.lockTouch || e.touches.length !== 1) return;
     swipeStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
   };
 
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length > 1) {
+      swipeStartRef.current = null;
+      multiTouchSuppressUntilRef.current = Date.now() + 350;
+    }
+  };
+
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (Date.now() < multiTouchSuppressUntilRef.current) {
+      swipeStartRef.current = null;
+      return;
+    }
     if (readerState.lockTouch || !swipeStartRef.current || e.changedTouches.length !== 1) return;
     const dx = e.changedTouches[0].clientX - swipeStartRef.current.x;
     const dy = e.changedTouches[0].clientY - swipeStartRef.current.y;
     swipeStartRef.current = null;
 
-    if ((readerState.canvasZoom || 1) > 1.15) return;
+    if ((readerState.canvasZoom || 1) > 1.02) return;
     if (Math.abs(dx) > 55 && Math.abs(dy) < 42) {
       turnPage(dx < 0 ? 1 : -1);
     }
   };
 
-  const markdownHtml = useMemo(() => {
-    if (item.type !== 'md') return '';
+  const markdownRendered = useMemo(() => {
+    if (item.type !== 'md') return { html: '', toc: [] as DocTocEntry[] };
     return renderSafeMarkdown(docText, notes);
   }, [item.type, docText, notes]);
 
-  const sandboxHtml = useMemo(() => {
-    if (item.type !== 'html') return '';
-    return buildSandboxedHtmlDoc(docText, {
-      theme: readerState.theme,
-      fontFamily: readerState.fontFamily,
-      fontSize: readerState.fontSize,
-      lineHeight: readerState.lineHeight,
-      columnWidthCh: readerState.columnWidthCh,
-      marginPx: readerState.marginPx,
-    });
-  }, [
-    item.type,
-    docText,
-    readerState.theme,
-    readerState.fontFamily,
-    readerState.fontSize,
-    readerState.lineHeight,
-    readerState.columnWidthCh,
-    readerState.marginPx,
-  ]);
+  const activeToc = item.type === 'md' ? markdownRendered.toc : docToc;
 
   const pagePins = useMemo(() => {
     return notes.filter(
       (n) =>
         n.anchorType === 'pin' &&
+        !n.anchorMeta?.rect &&
         (n.anchorMeta?.page ?? 1) === currentPage &&
         (!readerState.splitSpread ||
           !n.anchorMeta?.spreadSide ||
@@ -663,16 +663,69 @@ export function ReaderShell({
     );
   }, [notes, currentPage, readerState.splitSpread, readerState.spreadSide]);
 
-  const currentPageHasNotes = useMemo(() => {
-    return notes.some((n) => (n.anchorMeta?.page ?? Number(n.anchorValue)) === currentPage);
+  const pageReflowNotes = useMemo(() => {
+    return notes.filter(
+      (n) => n.anchorType === 'text' && (n.anchorMeta?.page ?? 1) === currentPage
+    );
   }, [notes, currentPage]);
 
-  const fontClass =
-    readerState.fontFamily === 'serif'
-      ? 'font-serif'
-      : readerState.fontFamily === 'mono'
-      ? 'font-mono'
-      : 'font-sans';
+  const pageCanvasHighlights = useMemo(() => {
+    return notes.filter(
+      (n) =>
+        (n.kind === 'highlight' || n.anchorType === 'text') &&
+        (n.anchorMeta?.page ?? 1) === currentPage &&
+        (!readerState.splitSpread ||
+          !n.anchorMeta?.spreadSide ||
+          n.anchorMeta.spreadSide === readerState.spreadSide)
+    );
+  }, [notes, currentPage, readerState.splitSpread, readerState.spreadSide]);
+
+  const clearActiveTextSelection = useCallback(() => {
+    setSelectedDraft(null);
+    window.getSelection()?.removeAllRanges();
+    const iframe = document.querySelector<HTMLIFrameElement>('iframe');
+    iframe?.contentWindow?.getSelection()?.removeAllRanges();
+  }, []);
+
+  const saveQuickTextHighlight = useCallback(
+    async (color: HighlightColor) => {
+      if (!selectedDraft) return;
+      setActiveHighlightColor(color);
+      const now = Date.now();
+      const label = `“${selectedDraft.quote.slice(0, 32)}${
+        selectedDraft.quote.length > 32 ? '…' : ''
+      }”`;
+      await db.notes.put({
+        id: createId('hl'),
+        itemId: item.id,
+        kind: 'highlight',
+        anchorType: 'text',
+        anchorValue: selectedDraft.quote,
+        anchorMeta: {
+          page: currentPage,
+          color,
+          quote: selectedDraft.quote,
+          prefix: selectedDraft.prefix,
+          suffix: selectedDraft.suffix,
+          occurrenceIndex: selectedDraft.occurrenceIndex,
+          scrollPercent:
+            item.type === 'md' || item.type === 'html' ? scrollProgress : undefined,
+        },
+        contextLabel: label,
+        content: '',
+        createdAt: now,
+        updatedAt: now,
+      });
+      clearActiveTextSelection();
+      showToast('Highlighted');
+    },
+    [selectedDraft, item.id, item.type, currentPage, scrollProgress, clearActiveTextSelection, showToast]
+  );
+
+  const currentPrintedLabel =
+    item.type === 'book-capture'
+      ? capturedPages[currentPage - 1]?.printedPageLabel
+      : undefined;
 
   const pct =
     item.type === 'md' || item.type === 'html'
@@ -682,403 +735,361 @@ export function ReaderShell({
   const zoom = readerState.canvasZoom || 1;
   const fitMode = readerState.fitMode || 'width';
 
+  const handleCoverGenerated = useCallback(
+    async (canvas: HTMLCanvasElement) => {
+      if (coverSavedRef.current || item.coverUri) return;
+      coverSavedRef.current = true;
+      const coverUri = await saveCanvasCoverThumbnail(item.id, canvas);
+      if (coverUri) {
+        await db.items.update(item.id, { coverUri }).catch(() => undefined);
+      }
+    },
+    [item.id, item.coverUri]
+  );
+
+  const highlightPillBottom = miniPlayerActive ? 'bottom-28' : 'bottom-16';
+
+  const plainSearchText = useMemo(() => {
+    if (item.type !== 'html') return docText;
+    const doc = new DOMParser().parseFromString(docText, 'text/html');
+    return doc.body.textContent || '';
+  }, [item.type, docText]);
+
   return (
     <div
-      className={`min-h-screen transition-colors duration-200 ${THEME_SURFACE[readerState.theme]} ${
+      data-inkly-theme={readerState.theme}
+      className={`min-h-screen bg-[var(--inkly-bg)] text-[var(--inkly-ink)] transition-colors duration-200 ${
         readerState.theme === 'kindle' ? 'epaper-grain' : ''
       }`}
     >
-      {/* Top Minimal Chrome */}
-      {chromeVisible && (
-        <header
-          className={`fixed top-0 inset-x-0 z-30 border-b backdrop-blur px-2.5 sm:px-4 py-2 flex items-center justify-between gap-2 ${
-            THEME_CHROME[readerState.theme]
-          }`}
-        >
-          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={onBack}
-              className="p-2 rounded-lg hover:bg-black/5 transition-colors shrink-0"
-              title="Back to shelf"
-              aria-label="Back to library"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-            <div className="min-w-0">
-              <h1 className="font-serif text-sm font-semibold truncate">{item.title}</h1>
-              <p className="text-[11px] font-mono opacity-65 truncate">
-                {item.type === 'pdf'
-                  ? readerState.epaperMode === 'canvas'
-                    ? 'E-Paper Canvas'
-                    : 'Smart Reflow'
-                  : item.type === 'book-capture'
-                  ? 'Book Capture'
-                  : 'Reflowable'}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            {/* Quick Resize / Zoom Controls */}
-            <div className="hidden sm:flex items-center border border-current/20 rounded-lg overflow-hidden mr-0.5">
-              <button
-                type="button"
-                id="reader-size-down-btn"
-                onClick={() => adjustSize(-1)}
-                title={isCanvasMode ? 'Zoom out' : 'Smaller text'}
-                className="px-2 py-1.5 text-xs font-mono hover:bg-black/5"
-              >
-                {isCanvasMode ? <Minus className="w-3.5 h-3.5" /> : 'A-'}
-              </button>
-              <span className="px-1.5 text-[11px] font-mono opacity-75 border-x border-current/15">
-                {isCanvasMode ? `${Math.round(zoom * 100)}%` : `${readerState.fontSize}px`}
-              </span>
-              <button
-                type="button"
-                id="reader-size-up-btn"
-                onClick={() => adjustSize(1)}
-                title={isCanvasMode ? 'Zoom in' : 'Larger text'}
-                className="px-2 py-1.5 text-xs font-mono hover:bg-black/5"
-              >
-                {isCanvasMode ? <Plus className="w-3.5 h-3.5" /> : 'A+'}
-              </button>
-            </div>
-
-            {isCanvasMode && (
-              <button
-                type="button"
-                onClick={() => patchState({ fitMode: fitMode === 'width' ? 'page' : 'width' })}
-                title={fitMode === 'width' ? 'Fit whole page to screen' : 'Fit page to width'}
-                className={`hidden md:inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-mono rounded-lg border border-current/20 ${
-                  fitMode === 'width' ? 'bg-current/10' : 'hover:bg-black/5'
-                }`}
-              >
-                <Maximize2 className="w-3 h-3" />
-                {fitMode === 'width' ? 'Width' : 'Fit'}
-              </button>
-            )}
-
-            {isCanvasMode && (
-              <button
-                type="button"
-                id="reader-pin-mode-btn"
-                onClick={() => setPinDropMode((v) => !v)}
-                title="Drop spatial pin on page"
-                className={`p-2 rounded-lg transition-colors ${
-                  pinDropMode ? 'bg-[#222222] text-[#F4F1EA]' : 'hover:bg-black/5'
-                }`}
-              >
-                <MapPin className="w-4 h-4" />
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={dropQuickBookmark}
-              title="Bookmark current page"
-              className="p-2 rounded-lg hover:bg-black/5"
-            >
-              <Bookmark className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              id="reader-notes-btn"
-              onClick={() => {
-                setPendingAnchor(null);
-                setNoteSheetOpen(true);
-              }}
-              title="Notes & Export (N)"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-current/20 hover:bg-black/5"
-            >
-              <MessageSquare className="w-3.5 h-3.5" />
-              {notes.length}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => patchState({ lockTouch: !readerState.lockTouch })}
-              title={readerState.lockTouch ? 'Unlock touch' : 'Lock touch'}
-              className={`hidden sm:inline-flex p-2 rounded-lg ${
-                readerState.lockTouch ? 'bg-current/10' : 'hover:bg-black/5'
-              }`}
-            >
-              {readerState.lockTouch ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-            </button>
-
-            <button
-              type="button"
-              id="reader-settings-btn"
-              onClick={() => setSettingsOpen(true)}
-              title="Reader settings"
-              className="p-2 rounded-lg hover:bg-black/5"
-            >
-              <Settings2 className="w-4 h-4" />
-            </button>
-          </div>
-        </header>
-      )}
+      <ReaderHeader
+        title={item.title}
+        itemType={item.type}
+        theme={readerState.theme}
+        chromeVisible={chromeVisible}
+        isCanvasMode={isCanvasMode}
+        isReflowMode={isReflowMode}
+        zoom={zoom}
+        fontSize={readerState.fontSize}
+        fitMode={fitMode}
+        pinDropMode={pinDropMode}
+        isBookmarked={Boolean(existingPageBookmark)}
+        notesCount={notes.length}
+        lockTouch={readerState.lockTouch}
+        onBack={onBack}
+        onAdjustSize={adjustSize}
+        onToggleFit={() => patchState({ fitMode: fitMode === 'width' ? 'page' : 'width' })}
+        onTogglePinDrop={() => {
+          setHighlightPenMode(false);
+          setPinDropMode((v) => !v);
+        }}
+        onToggleBookmark={toggleQuickBookmark}
+        onOpenNotes={() => {
+          setPendingAnchor(null);
+          setNoteSheetOpen(true);
+        }}
+        onOpenTocSearch={(tab) => {
+          setTocSearchTab(tab);
+          setTocSearchOpen(true);
+        }}
+        onToggleLockTouch={() => patchState({ lockTouch: !readerState.lockTouch })}
+        onCycleTheme={cycleTheme}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
       {/* Pin Drop Guidance Banner */}
       {pinDropMode && (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2 text-xs font-mono bg-[#222222] text-[#F4F1EA] rounded-full shadow-lg">
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2 text-xs font-mono bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-full shadow-lg">
           <span>Tap anywhere on the page to place a pin</span>
           <button
             type="button"
             onClick={() => setPinDropMode(false)}
-            className="underline opacity-80 hover:opacity-100"
+            className="underline opacity-85 hover:opacity-100"
           >
             Cancel
           </button>
         </div>
       )}
 
-      {/* Main Reading Canvas / Document Area */}
+      {/* Highlighter Pen Mode Banner */}
+      {highlightPenMode && isCanvasMode && (
+        <div
+          data-no-tap="true"
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2.5 px-3.5 py-1.5 text-xs font-mono bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] border border-[var(--inkly-border)] rounded-full shadow-lg"
+        >
+          <span className="hidden sm:inline">Drag to highlight</span>
+          <div className="flex items-center gap-1.5">
+            {(Object.keys(HIGHLIGHT_COLORS) as HighlightColor[]).map((c) => (
+              <button
+                key={c}
+                type="button"
+                aria-label={`Select ${HIGHLIGHT_COLORS[c].label} highlighter`}
+                onClick={() => setActiveHighlightColor(c)}
+                style={{ backgroundColor: HIGHLIGHT_COLORS[c].swatch }}
+                className={`w-4 h-4 rounded-full transition-transform ${
+                  activeHighlightColor === c
+                    ? 'ring-2 ring-offset-1 ring-[var(--inkly-ink)] scale-110'
+                    : 'opacity-70 hover:opacity-100'
+                }`}
+              />
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => setHighlightPenMode(false)}
+            className="px-2 py-0.5 rounded-full bg-[var(--inkly-ink)] text-[var(--inkly-bg)] text-[11px]"
+          >
+            Done
+          </button>
+        </div>
+      )}
+
+      {/* Main Reading Area */}
       <main
         onClick={handleReaderClick}
         onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
-        className={`min-h-screen ${chromeVisible ? 'pt-14' : 'pt-3'} pb-16 flex flex-col items-center select-text`}
+        className={`min-h-screen pt-12 ${
+          miniPlayerActive || scrubberOpen ? 'pb-28' : 'pb-14'
+        } flex flex-col items-center select-text`}
       >
         {loadingDoc ? (
-          <div className="my-auto text-sm font-mono opacity-65">Preparing e-paper surface...</div>
+          <div className="my-auto text-sm font-mono text-[var(--inkly-muted)]">
+            Preparing e-paper surface...
+          </div>
         ) : docError ? (
-          <div className="my-auto max-w-md p-6 border border-red-800/30 rounded-xl text-center space-y-3">
+          <div className="my-auto max-w-md p-6 border border-[var(--inkly-border)] bg-[var(--inkly-elevated)] rounded-xl text-center space-y-3">
             <p className="text-sm font-medium">{docError}</p>
             <button
               type="button"
               onClick={onBack}
-              className="px-4 py-2 text-xs bg-[#222222] text-[#F4F1EA] rounded-lg"
+              className="px-4 py-2 text-xs bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-lg"
             >
               Return to Library
             </button>
           </div>
         ) : (
           <>
-            {/* Mobile Quick Resize Strip when chrome visible */}
-            {chromeVisible && (isCanvasMode || isReflowMode) && (
-              <div
-                data-no-tap="true"
-                className="sm:hidden flex items-center justify-center gap-2 py-1.5 text-[11px] font-mono opacity-80"
-              >
-                <button
-                  type="button"
-                  onClick={() => adjustSize(-1)}
-                  className="px-2.5 py-1 rounded border border-current/25"
-                >
-                  {isCanvasMode ? 'Zoom -' : 'A-'}
-                </button>
-                <span>{isCanvasMode ? `${Math.round(zoom * 100)}%` : `${readerState.fontSize}px`}</span>
-                <button
-                  type="button"
-                  onClick={() => adjustSize(1)}
-                  className="px-2.5 py-1 rounded border border-current/25"
-                >
-                  {isCanvasMode ? 'Zoom +' : 'A+'}
-                </button>
-              </div>
-            )}
 
-            {/* Markdown Viewer */}
             {item.type === 'md' && (
-              <article
-                className={`w-full inkly-prose ${fontClass}`}
-                style={{
-                  maxWidth: `${readerState.columnWidthCh}ch`,
-                  fontSize: `${readerState.fontSize}px`,
-                  lineHeight: readerState.lineHeight,
-                  paddingLeft: `${readerState.marginPx}px`,
-                  paddingRight: `${readerState.marginPx}px`,
-                  paddingTop: '14px',
-                  paddingBottom: '48px',
+              <ReflowViewport
+                mode="md"
+                markdownHtml={markdownRendered.html}
+                pageNotes={notes}
+                currentPage={1}
+                fontFamily={readerState.fontFamily}
+                fontSize={readerState.fontSize}
+                lineHeight={readerState.lineHeight}
+                columnWidthCh={readerState.columnWidthCh}
+                marginPx={readerState.marginPx}
+                initialScrollProgress={item.progress}
+                focusedNoteId={focusedNoteId}
+                scrollToElementId={scrollToElementId}
+                onFocusNote={(noteId) => {
+                  setFocusedNoteId(noteId);
+                  setPendingAnchor(null);
+                  setNoteSheetOpen(true);
                 }}
-                dangerouslySetInnerHTML={{ __html: markdownHtml }}
+                onInitialScrollRestored={() => {
+                  docReadyForProgressRef.current = true;
+                }}
               />
             )}
 
-            {/* Sandboxed HTML Viewer (JS strictly disabled) */}
             {item.type === 'html' && (
-              <iframe
-                ref={iframeRef}
+              <HtmlSandboxViewport
+                rawHtml={docText}
                 title={item.title}
-                sandbox="allow-same-origin"
-                srcDoc={sandboxHtml}
-                onLoad={() => {
-                  const frame = iframeRef.current;
-                  if (!frame?.contentDocument || !frame.contentWindow) return;
-                  const readFrameSel = () => {
-                    const sel = frame.contentWindow?.getSelection()?.toString().trim() || '';
-                    if (sel.length >= 2) {
-                      setSelectedSnippet(sel.slice(0, 280));
-                    } else {
-                      setSelectedSnippet(null);
-                    }
-                  };
-                  frame.contentDocument.addEventListener('mouseup', () => setTimeout(readFrameSel, 30));
-                  frame.contentDocument.addEventListener('touchend', () => setTimeout(readFrameSel, 120));
-                  frame.contentWindow.addEventListener('scroll', () => {
-                    const docEl = frame.contentDocument?.documentElement;
-                    if (!docEl) return;
-                    const max = docEl.scrollHeight - frame.clientHeight;
-                    if (max > 10) {
-                      setScrollProgress(clamp((frame.contentWindow?.scrollY || 0) / max, 0, 1));
-                    }
-                  });
+                notes={notes}
+                theme={readerState.theme}
+                fontFamily={readerState.fontFamily}
+                fontSize={readerState.fontSize}
+                lineHeight={readerState.lineHeight}
+                columnWidthCh={readerState.columnWidthCh}
+                marginPx={readerState.marginPx}
+                initialScrollProgress={item.progress}
+                focusedNoteId={focusedNoteId}
+                scrollToElementId={scrollToElementId}
+                lockTouch={readerState.lockTouch}
+                onTocExtracted={setDocToc}
+                onScrollProgress={(pct) => {
+                  docReadyForProgressRef.current = true;
+                  setScrollProgress(pct);
                 }}
-                className="w-full flex-1 min-h-[calc(100vh-7.5rem)] border-0"
+                onTextSelected={setSelectedDraft}
+                onFocusNote={(noteId) => {
+                  setFocusedNoteId(noteId);
+                  setPendingAnchor(null);
+                  setNoteSheetOpen(true);
+                }}
+                onToggleChrome={() => setChromeVisible((v) => !v)}
+                onForwardKey={handleShortcutKey}
               />
             )}
 
-            {/* PDF Smart Reflow Mode */}
             {item.type === 'pdf' && readerState.epaperMode === 'reflow' && (
-              <article
-                className={`w-full inkly-prose ${fontClass}`}
-                style={{
-                  maxWidth: `${readerState.columnWidthCh}ch`,
-                  fontSize: `${readerState.fontSize}px`,
-                  lineHeight: readerState.lineHeight,
-                  paddingLeft: `${readerState.marginPx}px`,
-                  paddingRight: `${readerState.marginPx}px`,
-                  paddingTop: '14px',
-                  paddingBottom: '48px',
+              <ReflowViewport
+                mode="pdf-reflow"
+                reflowBlocks={reflowBlocks}
+                hasBrokenUnicode={reflowBrokenUnicode}
+                pageNotes={pageReflowNotes}
+                currentPage={currentPage}
+                fontFamily={readerState.fontFamily}
+                fontSize={readerState.fontSize}
+                lineHeight={readerState.lineHeight}
+                columnWidthCh={readerState.columnWidthCh}
+                marginPx={readerState.marginPx}
+                focusedNoteId={focusedNoteId}
+                onFocusNote={(noteId) => {
+                  setFocusedNoteId(noteId);
+                  setPendingAnchor(null);
+                  setNoteSheetOpen(true);
                 }}
-              >
-                {reflowBlocks.length === 0 ? (
-                  <div className="py-12 text-center space-y-3 opacity-75">
-                    <p className="text-sm">
-                      No extractable text on page {currentPage} (likely a scanned page).
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => patchState({ epaperMode: 'canvas' })}
-                      className="px-3.5 py-2 text-xs font-mono border border-current/30 rounded-lg"
-                    >
-                      Switch to E-Paper Canvas View
-                    </button>
-                  </div>
-                ) : (
-                  reflowBlocks.map((b, i) =>
-                    b.type === 'heading' ? <h2 key={i}>{b.text}</h2> : <p key={i}>{b.text}</p>
-                  )
-                )}
-              </article>
+                onSwitchToCanvas={() => patchState({ epaperMode: 'canvas' })}
+              />
             )}
 
-            {/* E-Paper Canvas View (Scanned PDFs & Physical Book Captures) */}
             {isCanvasMode && (
-              <div className="w-full overflow-x-auto flex justify-center px-2 sm:px-4 py-1">
-                <div
-                  ref={pageSurfaceRef}
-                  onPointerDown={handleSurfacePointerDown}
-                  onPointerMove={handleSurfacePointerMove}
-                  onPointerUp={cancelLongPress}
-                  onPointerLeave={cancelLongPress}
-                  style={
-                    fitMode === 'width'
-                      ? {
-                          width: zoom <= 1 ? `min(100%, ${Math.round(920 * zoom)}px)` : `${Math.round(920 * zoom)}px`,
-                        }
-                      : undefined
+              <PdfCanvasViewport
+                item={item}
+                pdfDoc={pdfDocRef.current}
+                capturedPages={capturedPages}
+                pageCache={pageCacheRef.current}
+                currentPage={currentPage}
+                readerState={readerState}
+                pinsForCurrentPage={pagePins}
+                highlightsForCurrentPage={pageCanvasHighlights}
+                pinDropMode={pinDropMode}
+                highlightPenMode={highlightPenMode}
+                activeHighlightColor={activeHighlightColor}
+                onPlacePin={({ x, y, page, spreadSide }) => {
+                  setPinDropMode(false);
+                  setPendingAnchor({
+                    kind: 'note',
+                    anchorType: 'pin',
+                    anchorValue: `${x.toFixed(3)},${y.toFixed(3)}`,
+                    anchorMeta: {
+                      page,
+                      spreadSide,
+                      x,
+                      y,
+                    },
+                    contextLabel: `Pin · p. ${page}`,
+                  });
+                  setNoteSheetOpen(true);
+                }}
+                onClickPin={(noteId) => {
+                  setFocusedNoteId(noteId);
+                  setPendingAnchor(null);
+                  setNoteSheetOpen(true);
+                }}
+                onCreateRectHighlight={async ({ rect, page, spreadSide }) => {
+                  const now = Date.now();
+                  await db.notes.put({
+                    id: createId('hl'),
+                    itemId: item.id,
+                    kind: 'highlight',
+                    anchorType: 'pin',
+                    anchorValue: `${rect.x.toFixed(3)},${rect.y.toFixed(3)}`,
+                    anchorMeta: {
+                      page,
+                      spreadSide,
+                      x: rect.x,
+                      y: rect.y,
+                      rect,
+                      color: activeHighlightColor,
+                    },
+                    contextLabel: `Highlight · p. ${page}`,
+                    content: '',
+                    createdAt: now,
+                    updatedAt: now,
+                  });
+                  showToast('Highlighted');
+                }}
+                onClickHighlight={(noteId) => {
+                  setFocusedNoteId(noteId);
+                  setPendingAnchor(null);
+                  setNoteSheetOpen(true);
+                }}
+                onChangeZoom={(nextZoom) => {
+                  const clamped = clamp(nextZoom, 0.75, 3.0);
+                  patchState({ canvasZoom: clamped });
+                  showToast(`Zoom ${Math.round(clamped * 100)}%`);
+                }}
+                onWillDoubleTapZoom={() => {
+                  if (centerTapTimerRef.current !== null) {
+                    clearTimeout(centerTapTimerRef.current);
+                    centerTapTimerRef.current = null;
                   }
-                  className={`relative inline-block shadow-sm border border-current/15 rounded overflow-hidden select-none transition-opacity duration-150 ${
-                    pinDropMode ? 'cursor-crosshair ring-2 ring-[#222222]' : ''
-                  } ${renderingPage ? 'opacity-80' : 'opacity-100'}`}
-                >
-                  <canvas
-                    ref={canvasHostRef}
-                    className={
-                      fitMode === 'width'
-                        ? 'block w-full h-auto'
-                        : 'block max-w-full max-h-[calc(100vh-8.5rem)] w-auto h-auto mx-auto'
-                    }
-                  />
-
-                  {/* Spatial Pin Dots */}
-                  {pagePins.map((pin) => {
-                    const x = (pin.anchorMeta?.x ?? 0.5) * 100;
-                    const y = (pin.anchorMeta?.y ?? 0.5) * 100;
-                    return (
-                      <button
-                        key={pin.id}
-                        type="button"
-                        data-pin-dot="true"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setFocusedNoteId(pin.id);
-                          setPendingAnchor(null);
-                          setNoteSheetOpen(true);
-                        }}
-                        style={{ left: `${x}%`, top: `${y}%` }}
-                        title={pin.content}
-                        className="absolute -translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-[#222222] text-[#F4F1EA] border-2 border-[#F4F1EA] shadow-md flex items-center justify-center text-[11px] font-mono hover:scale-110 transition-transform"
-                      >
-                        •
-                      </button>
-                    );
-                  })}
-
-                  {/* Always-visible subtle bottom-right page note dot */}
-                  <button
-                    type="button"
-                    data-pin-dot="true"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setPendingAnchor(null);
-                      setNoteSheetOpen(true);
-                    }}
-                    title="Page note"
-                    className={`absolute bottom-3 right-3 w-7 h-7 rounded-full flex items-center justify-center transition-all ${
-                      currentPageHasNotes
-                        ? 'bg-[#222222] text-[#F4F1EA] shadow'
-                        : 'bg-current/15 text-current opacity-60 hover:opacity-100'
-                    }`}
-                  >
-                    <span className="w-2 h-2 rounded-full bg-current" />
-                  </button>
-                </div>
-              </div>
+                }}
+                onCoverGenerated={handleCoverGenerated}
+              />
             )}
           </>
         )}
       </main>
 
-      {/* Floating Highlight-to-Note Pill */}
-      {selectedSnippet && (
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40" data-no-tap="true">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              setPendingAnchor({
-                kind: 'highlight',
-                anchorType: 'text',
-                anchorValue: selectedSnippet,
-                anchorMeta: {
-                  page: currentPage,
-                  quote: selectedSnippet,
-                },
-                contextLabel: `“${selectedSnippet.slice(0, 32)}${
-                  selectedSnippet.length > 32 ? '…' : ''
-                }”`,
-              });
-              setNoteSheetOpen(true);
-              setSelectedSnippet(null);
-              window.getSelection()?.removeAllRanges();
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#222222] text-[#F4F1EA] rounded-full shadow-lg hover:bg-[#333333]"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            Highlight & Anchor Note
-          </button>
+      {/* Floating Highlighter Bar (1-tap colors + Highlight & Anchor Note) */}
+      {selectedDraft && (
+        <div
+          className={`fixed ${highlightPillBottom} left-1/2 -translate-x-1/2 z-40`}
+          data-no-tap="true"
+        >
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] border border-[var(--inkly-border)] shadow-xl">
+            <div className="flex items-center gap-1.5 pr-1.5 border-r border-[var(--inkly-border)]">
+              {(Object.keys(HIGHLIGHT_COLORS) as HighlightColor[]).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  aria-label={`Highlight ${HIGHLIGHT_COLORS[c].label}`}
+                  title={`Highlight ${HIGHLIGHT_COLORS[c].label}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    saveQuickTextHighlight(c);
+                  }}
+                  style={{ backgroundColor: HIGHLIGHT_COLORS[c].swatch }}
+                  className="w-5 h-5 rounded-full border border-black/15 hover:scale-110 transition-transform"
+                />
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPendingAnchor({
+                  kind: 'highlight',
+                  anchorType: 'text',
+                  anchorValue: selectedDraft.quote,
+                  anchorMeta: {
+                    page: currentPage,
+                    color: activeHighlightColor,
+                    quote: selectedDraft.quote,
+                    prefix: selectedDraft.prefix,
+                    suffix: selectedDraft.suffix,
+                    occurrenceIndex: selectedDraft.occurrenceIndex,
+                    scrollPercent:
+                      item.type === 'md' || item.type === 'html' ? scrollProgress : undefined,
+                  },
+                  contextLabel: `“${selectedDraft.quote.slice(0, 32)}${
+                    selectedDraft.quote.length > 32 ? '…' : ''
+                  }”`,
+                });
+                setNoteSheetOpen(true);
+                clearActiveTextSelection();
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-full hover:opacity-90 whitespace-nowrap"
+            >
+              <Sparkles className="w-3 h-3 text-[var(--inkly-accent)]" />
+              Highlight & Anchor Note
+            </button>
+          </div>
         </div>
       )}
 
       {/* Toast confirmation */}
       {toast && (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 text-xs font-mono bg-[#222222] text-[#F4F1EA] rounded-full shadow">
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 text-xs font-mono bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-full shadow-lg">
           {toast}
         </div>
       )}
@@ -1087,13 +1098,13 @@ export function ReaderShell({
       {scrubberOpen && (item.type === 'pdf' || item.type === 'book-capture') && (
         <div
           data-no-tap="true"
-          className={`fixed bottom-12 left-4 right-4 max-w-lg mx-auto z-40 border rounded-xl px-4 py-3 shadow-lg ${
-            THEME_CHROME[readerState.theme]
-          }`}
+          className={`fixed ${
+            miniPlayerActive ? 'bottom-28' : 'bottom-12'
+          } left-4 right-4 max-w-lg mx-auto z-40 border border-[var(--inkly-border)] bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] rounded-xl px-4 py-3 shadow-lg`}
         >
           <div className="flex items-center justify-between text-[11px] font-mono mb-1.5">
             <span>Jump to page</span>
-            <span>
+            <span className="tabular-nums">
               p. {currentPage} / {totalPages}
             </span>
           </div>
@@ -1106,126 +1117,48 @@ export function ReaderShell({
               setCurrentPage(parseInt(e.target.value, 10));
               window.scrollTo({ top: 0 });
             }}
-            className="w-full accent-[#222222]"
+            className="w-full accent-[var(--inkly-ink)]"
           />
         </div>
       )}
 
-      {/* Ultra-Thin Bottom Progress Strip */}
-      <footer
-        className={`fixed bottom-0 inset-x-0 z-30 border-t px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 text-[11px] font-mono transition-opacity duration-200 ${
-          THEME_CHROME[readerState.theme]
-        } ${chromeVisible ? 'opacity-100' : 'opacity-80'}`}
-      >
-        <div className="flex items-center gap-1.5">
-          {(item.type === 'pdf' || item.type === 'book-capture') && (
-            <>
-              <button
-                type="button"
-                id="reader-prev-page-btn"
-                disabled={currentPage <= 1 && (!readerState.splitSpread || readerState.spreadSide === 'left')}
-                onClick={() => turnPage(-1)}
-                className="p-1.5 rounded hover:bg-black/5 disabled:opacity-30"
-                title="Previous page"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-
-              {pageJumpOpen ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const parsed = parseInt(pageJumpDraft, 10);
-                    if (!Number.isNaN(parsed)) {
-                      setCurrentPage(clamp(parsed, 1, totalPages));
-                      window.scrollTo({ top: 0 });
-                    }
-                    setPageJumpOpen(false);
-                  }}
-                  className="inline-flex items-center gap-1"
-                >
-                  <span>p.</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={totalPages}
-                    autoFocus
-                    value={pageJumpDraft}
-                    onChange={(e) => setPageJumpDraft(e.target.value)}
-                    onBlur={() => setPageJumpOpen(false)}
-                    className="w-12 px-1 py-0.5 text-center rounded border border-current/30 bg-transparent focus:outline-none"
-                  />
-                  <span>/ {totalPages}</span>
-                </form>
-              ) : (
-                <button
-                  type="button"
-                  id="reader-page-indicator"
-                  onClick={() => {
-                    setPageJumpDraft(String(currentPage));
-                    setPageJumpOpen(true);
-                  }}
-                  title="Click to enter page number"
-                  className="px-1.5 py-1 rounded hover:bg-black/5"
-                >
-                  p. {currentPage} / {totalPages}
-                  {readerState.splitSpread ? ` (${readerState.spreadSide === 'left' ? 'L' : 'R'})` : ''}{' '}
-                  · {pct}%
-                </button>
-              )}
-
-              <button
-                type="button"
-                id="reader-next-page-btn"
-                disabled={
-                  currentPage >= totalPages &&
-                  (!readerState.splitSpread || readerState.spreadSide === 'right')
-                }
-                onClick={() => turnPage(1)}
-                className="p-1.5 rounded hover:bg-black/5 disabled:opacity-30"
-                title="Next page"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-
-              {totalPages > 3 && (
-                <button
-                  type="button"
-                  onClick={() => setScrubberOpen((v) => !v)}
-                  title="Page scrubber"
-                  className={`p-1.5 rounded ${scrubberOpen ? 'bg-current/15' : 'hover:bg-black/5'}`}
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </>
-          )}
-          {(item.type === 'md' || item.type === 'html') && <span>{pct}% read</span>}
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              setPendingAnchor(null);
-              setNoteSheetOpen(true);
-            }}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-black/5"
-          >
-            {currentPageHasNotes && <span className="w-1.5 h-1.5 rounded-full bg-current" />}
-            Notes
-          </button>
-          {!chromeVisible && (
-            <button
-              type="button"
-              onClick={() => setChromeVisible(true)}
-              className="underline opacity-80 px-1"
-            >
-              Menu
-            </button>
-          )}
-        </div>
-      </footer>
+      <ReaderFooter
+        itemType={item.type}
+        currentPage={currentPage}
+        totalPages={totalPages}
+        printedPageLabel={currentPrintedLabel}
+        pct={pct}
+        isCanvasMode={isCanvasMode}
+        isReflowMode={isReflowMode}
+        zoom={zoom}
+        fontSize={readerState.fontSize}
+        fitMode={fitMode}
+        splitSpread={readerState.splitSpread}
+        spreadSide={readerState.spreadSide}
+        chromeVisible={chromeVisible}
+        scrubberOpen={scrubberOpen}
+        highlightPenMode={highlightPenMode}
+        onTurnPage={turnPage}
+        onJumpToPage={(page) => {
+          setCurrentPage(page);
+          window.scrollTo({ top: 0 });
+        }}
+        onAdjustSize={adjustSize}
+        onResetZoom={() => {
+          patchState({ canvasZoom: 1.0 });
+          showToast('Zoom 100%');
+        }}
+        onToggleFit={() => patchState({ fitMode: fitMode === 'width' ? 'page' : 'width' })}
+        onToggleSpreadSide={() =>
+          patchState({ spreadSide: readerState.spreadSide === 'left' ? 'right' : 'left' })
+        }
+        onToggleScrubber={() => setScrubberOpen((v) => !v)}
+        onToggleHighlightPen={() => {
+          setPinDropMode(false);
+          setHighlightPenMode((v) => !v);
+        }}
+        onShowChrome={() => setChromeVisible(true)}
+      />
 
       <ReaderSettingsSheet
         isOpen={settingsOpen}
@@ -1234,6 +1167,25 @@ export function ReaderShell({
         wakeActive={wakeActive}
         onChange={patchState}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <ReaderTocSearchSheet
+        isOpen={tocSearchOpen}
+        initialTab={tocSearchTab}
+        itemType={item.type}
+        pdfDoc={pdfDocRef.current}
+        pdfToc={pdfToc}
+        docToc={activeToc}
+        plainSearchText={plainSearchText}
+        onJumpToPage={(page) => {
+          setCurrentPage(clamp(page, 1, totalPages));
+          window.scrollTo({ top: 0 });
+        }}
+        onJumpToElementId={(id) => {
+          setScrollToElementId(null);
+          requestAnimationFrame(() => setScrollToElementId(id));
+        }}
+        onClose={() => setTocSearchOpen(false)}
       />
 
       <NoteSheet
@@ -1249,15 +1201,26 @@ export function ReaderShell({
         onJumpToNote={(note) => {
           const targetPage =
             note.anchorMeta?.page ?? (note.anchorType === 'page' ? Number(note.anchorValue) : undefined);
-          if (targetPage && !Number.isNaN(targetPage)) {
+          if (targetPage && !Number.isNaN(targetPage) && (item.type === 'pdf' || item.type === 'book-capture')) {
             setCurrentPage(clamp(targetPage, 1, totalPages));
             if (note.anchorMeta?.spreadSide) {
               patchState({ spreadSide: note.anchorMeta.spreadSide });
             }
             window.scrollTo({ top: 0 });
+          } else if (
+            (item.type === 'md' || item.type === 'html') &&
+            note.anchorMeta?.scrollPercent !== undefined &&
+            note.anchorType === 'page'
+          ) {
+            const max = document.documentElement.scrollHeight - window.innerHeight;
+            if (max > 10) {
+              window.scrollTo({ top: Math.round(note.anchorMeta.scrollPercent * max), behavior: 'smooth' });
+            }
           }
-          setFocusedNoteId(note.id);
+          setFocusedNoteId(null);
+          requestAnimationFrame(() => setFocusedNoteId(note.id));
         }}
+        onDeleteNote={onDeleteNote}
         onClose={() => {
           setNoteSheetOpen(false);
           setFocusedNoteId(null);

@@ -2,13 +2,136 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
+:root,
+[data-inkly-theme='kindle'] {
+  color-scheme: light;
   --inkly-bg: #F4F1EA;
   --inkly-surface: #ECE8DF;
+  --inkly-elevated: #F9F7F2;
   --inkly-ink: #222222;
   --inkly-muted: #6B6860;
-  --inkly-border: #DDD7CB;
-  --inkly-accent: #222222;
+  --inkly-border: #D8D1C4;
+  --inkly-border-strong: #B9B0A0;
+  --inkly-accent: #9E472A;
+  --inkly-highlight: rgba(230, 184, 62, 0.36);
+  --inkly-hl-amber-bg: rgba(230, 184, 62, 0.36);
+  --inkly-hl-amber-bd: #C0881A;
+  --inkly-hl-green-bg: rgba(98, 173, 114, 0.32);
+  --inkly-hl-green-bd: #438D53;
+  --inkly-hl-blue-bg: rgba(88, 152, 214, 0.30);
+  --inkly-hl-blue-bd: #3C7BBA;
+  --inkly-hl-pink-bg: rgba(216, 110, 134, 0.30);
+  --inkly-hl-pink-bd: #BA4B66;
+  --inkly-control-shadow: 0 1px 2px rgba(34, 34, 34, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  --inkly-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%236B6860' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+[data-inkly-theme='sepia'] {
+  color-scheme: light;
+  --inkly-bg: #EDE3D2;
+  --inkly-surface: #E4D8C4;
+  --inkly-elevated: #F3EBDC;
+  --inkly-ink: #2B2318;
+  --inkly-muted: #746755;
+  --inkly-border: #CEBFA6;
+  --inkly-border-strong: #AC9A7E;
+  --inkly-accent: #8C3B20;
+  --inkly-highlight: rgba(214, 166, 54, 0.34);
+  --inkly-hl-amber-bg: rgba(214, 166, 54, 0.34);
+  --inkly-hl-amber-bd: #A87414;
+  --inkly-hl-green-bg: rgba(86, 158, 100, 0.30);
+  --inkly-hl-green-bd: #3D7E4B;
+  --inkly-hl-blue-bg: rgba(78, 138, 198, 0.28);
+  --inkly-hl-blue-bd: #366FA6;
+  --inkly-hl-pink-bg: rgba(202, 98, 122, 0.28);
+  --inkly-hl-pink-bd: #A8405A;
+  --inkly-control-shadow: 0 1px 2px rgba(43, 35, 24, 0.06), inset 0 1px 0 rgba(255, 252, 244, 0.55);
+  --inkly-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23746755' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+[data-inkly-theme='oled'] {
+  color-scheme: dark;
+  --inkly-bg: #000000;
+  --inkly-surface: #0F0F0E;
+  --inkly-elevated: #161614;
+  --inkly-ink: #E5E1D8;
+  --inkly-muted: #969186;
+  --inkly-border: #30302C;
+  --inkly-border-strong: #4A4943;
+  --inkly-accent: #D98A6C;
+  --inkly-highlight: rgba(230, 184, 62, 0.28);
+  --inkly-hl-amber-bg: rgba(230, 184, 62, 0.28);
+  --inkly-hl-amber-bd: #E2AC44;
+  --inkly-hl-green-bg: rgba(108, 189, 125, 0.28);
+  --inkly-hl-green-bd: #6DBD7D;
+  --inkly-hl-blue-bg: rgba(102, 170, 232, 0.28);
+  --inkly-hl-blue-bd: #66AAE8;
+  --inkly-hl-pink-bg: rgba(229, 126, 150, 0.28);
+  --inkly-hl-pink-bd: #E57E96;
+  --inkly-control-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --inkly-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23969186' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+@layer components {
+  select,
+  .inkly-select {
+    appearance: none;
+    -webkit-appearance: none;
+    background-color: var(--inkly-elevated);
+    color: var(--inkly-ink);
+    border: 1px solid var(--inkly-border);
+    border-radius: 0.55rem;
+    padding-right: 1.95rem;
+    background-image: var(--inkly-chevron);
+    background-repeat: no-repeat;
+    background-position: right 0.55rem center;
+    background-size: 0.85rem 0.85rem;
+    box-shadow: var(--inkly-control-shadow);
+    cursor: pointer;
+    font-weight: 500;
+    transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  select:hover,
+  .inkly-select:hover {
+    border-color: var(--inkly-border-strong);
+  }
+
+  select:focus-visible,
+  .inkly-select:focus-visible,
+  button:focus-visible,
+  input[type='search']:focus-visible,
+  input[type='text']:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+    border-color: var(--inkly-accent);
+    box-shadow: 0 0 0 2px var(--inkly-bg), 0 0 0 3.5px var(--inkly-accent);
+  }
+
+  select option {
+    background-color: var(--inkly-elevated);
+    color: var(--inkly-ink);
+  }
+
+  .inkly-pill-group {
+    border: 1px solid var(--inkly-border);
+    background-color: var(--inkly-surface);
+    border-radius: 0.6rem;
+    box-shadow: var(--inkly-control-shadow);
+  }
+
+  button[class*='border']:not(:disabled) {
+    box-shadow: var(--inkly-control-shadow);
+    transition: border-color 140ms ease, background-color 140ms ease, transform 90ms ease, box-shadow 140ms ease;
+  }
+
+  button[class*='border']:not(:disabled):hover {
+    border-color: var(--inkly-border-strong);
+  }
+
+  button[class*='border']:not(:disabled):active {
+    transform: translateY(0.5px);
+  }
 }
 
 * {
@@ -24,11 +147,11 @@ body,
 body {
   background-color: var(--inkly-bg);
   color: var(--inkly-ink);
-  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans Devanagari', sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
-/* Subtle paper grain texture without clutter */
+/* Subtle paper grain texture without visual clutter */
 .epaper-grain {
   background-image: radial-gradient(rgba(34, 34, 34, 0.028) 1px, transparent 0);
   background-size: 22px 22px;
@@ -44,6 +167,7 @@ body {
   line-height: 1.25;
   margin-top: 1.6em;
   margin-bottom: 0.6em;
+  scroll-margin-top: 72px;
 }
 
 .inkly-prose h1 {
@@ -64,9 +188,9 @@ body {
 }
 
 .inkly-prose blockquote {
-  border-left: 2px solid currentColor;
+  border-left: 2px solid var(--inkly-muted);
   padding-left: 1rem;
-  opacity: 0.85;
+  opacity: 0.88;
   font-style: italic;
   margin: 1.25em 0;
 }
@@ -76,7 +200,7 @@ body {
   border-radius: 6px;
   overflow-x: auto;
   font-size: 0.88em;
-  background: rgba(128, 128, 128, 0.1);
+  background: rgba(128, 128, 128, 0.12);
   margin: 1.1em 0;
 }
 
@@ -105,17 +229,97 @@ body {
 
 .inkly-prose hr {
   border: 0;
-  border-top: 1px solid currentColor;
-  opacity: 0.18;
+  border-top: 1px solid var(--inkly-border);
   margin: 2em 0;
 }
 
 .inkly-prose mark.inkly-highlight {
-  background-color: rgba(214, 179, 92, 0.34);
+  background-color: var(--inkly-hl-amber-bg);
   color: inherit;
+  border-bottom: 1.5px solid var(--inkly-hl-amber-bd);
   border-radius: 2px;
   padding: 0 2px;
   cursor: pointer;
+}
+
+.inkly-prose mark.inkly-highlight[data-hl-color='green'] {
+  background-color: var(--inkly-hl-green-bg);
+  border-bottom-color: var(--inkly-hl-green-bd);
+}
+
+.inkly-prose mark.inkly-highlight[data-hl-color='blue'] {
+  background-color: var(--inkly-hl-blue-bg);
+  border-bottom-color: var(--inkly-hl-blue-bd);
+}
+
+.inkly-prose mark.inkly-highlight[data-hl-color='pink'] {
+  background-color: var(--inkly-hl-pink-bg);
+  border-bottom-color: var(--inkly-hl-pink-bd);
+}
+
+@keyframes inkly-highlight-pulse {
+  0% {
+    outline: 3px solid var(--inkly-accent);
+    outline-offset: 2px;
+  }
+  100% {
+    outline: 0 solid transparent;
+    outline-offset: 4px;
+  }
+}
+
+.inkly-prose mark.inkly-highlight.inkly-pulse {
+  animation: inkly-highlight-pulse 1.5s ease-out;
+}
+
+/* PDF.js selectable TextLayer overlay for Canvas Mode */
+.inkly-pdf-textlayer .textLayer {
+  position: absolute;
+  inset: 0;
+  text-align: initial;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+}
+
+.inkly-pdf-textlayer .textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.inkly-pdf-textlayer .textLayer ::selection {
+  background: var(--inkly-highlight);
+}
+
+.inkly-pdf-textlayer .textLayer mark.inkly-highlight {
+  color: transparent !important;
+  background-color: var(--inkly-hl-amber-bg);
+  border-bottom: 1.5px solid var(--inkly-hl-amber-bd);
+  border-radius: 2px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.inkly-pdf-textlayer .textLayer mark.inkly-highlight[data-hl-color='green'] {
+  background-color: var(--inkly-hl-green-bg);
+  border-bottom-color: var(--inkly-hl-green-bd);
+}
+
+.inkly-pdf-textlayer .textLayer mark.inkly-highlight[data-hl-color='blue'] {
+  background-color: var(--inkly-hl-blue-bg);
+  border-bottom-color: var(--inkly-hl-blue-bd);
+}
+
+.inkly-pdf-textlayer .textLayer mark.inkly-highlight[data-hl-color='pink'] {
+  background-color: var(--inkly-hl-pink-bg);
+  border-bottom-color: var(--inkly-hl-pink-bd);
 }
 
 /* Custom thin scrollbars */
@@ -129,10 +333,20 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(107, 104, 96, 0.25);
+  background: rgba(107, 104, 96, 0.28);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(107, 104, 96, 0.45);
+  background: rgba(107, 104, 96, 0.48);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

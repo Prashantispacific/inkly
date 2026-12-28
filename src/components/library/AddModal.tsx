@@ -1,9 +1,17 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { Camera, FileUp, Loader2, X, Youtube } from 'lucide-react';
-import { db, DEFAULT_READER_STATE, type ItemType, type LibraryItem } from '../../db/schema';
-import { saveBinaryFile } from '../../services/storageService';
-import { detectPdfProfile, loadPdfDocument } from '../../engines/pdfEngine';
-import { fetchYouTubeMeta } from '../../engines/youtube';
+import {
+  db,
+  DEFAULT_READER_STATE,
+  getAppSetting,
+  type ItemType,
+  type LibraryItem,
+  type ReaderTheme,
+} from '../../db/schema';
+import { detectPdfProfile, loadPdfDocument, renderPdfPageCanvas } from '../../engines/pdfEngine';
+import { fetchYouTubeMeta, parseYouTubeStartSeconds } from '../../engines/youtube';
+import { saveBinaryFile, saveCanvasCoverThumbnail } from '../../services/storageService';
 import { createId } from '../../utils/formatters';
 
 interface AddModalProps {
@@ -17,8 +25,15 @@ function inferItemType(file: File): ItemType | null {
   const name = file.name.toLowerCase();
   const mime = file.type.toLowerCase();
   if (name.endsWith('.pdf') || mime === 'application/pdf') return 'pdf';
-  if (name.endsWith('.md') || name.endsWith('.markdown') || name.endsWith('.txt') || mime === 'text/markdown' || mime === 'text/plain')
+  if (
+    name.endsWith('.md') ||
+    name.endsWith('.markdown') ||
+    name.endsWith('.txt') ||
+    mime === 'text/markdown' ||
+    mime === 'text/plain'
+  ) {
     return 'md';
+  }
   if (name.endsWith('.html') || name.endsWith('.htm') || mime === 'text/html') return 'html';
   if (mime.startsWith('audio/') || /\.(mp3|wav|m4a|ogg|aac|flac)$/.test(name)) return 'audio';
   if (mime.startsWith('video/') || /\.(mp4|webm|mov|mkv)$/.test(name)) return 'video';
@@ -43,6 +58,18 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    if (!isOpen) {
+      setTab('file');
+      setTagsInput('');
+      setYtUrl('');
+      setYtTitle('');
+      setError(null);
+      setBusy(false);
+      setDragActive(false);
+    }
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const parseTags = () =>
@@ -51,15 +78,17 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
       .map((t) => t.trim())
       .filter(Boolean);
 
-  const handleFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleFiles = async (files: FileList | File[] | null) => {
+    const selectedFiles = files ? Array.from(files) : [];
+    if (selectedFiles.length === 0) return;
     setError(null);
     setBusy(true);
     try {
+      const activeTheme = await getAppSetting<ReaderTheme>('globalTheme', 'kindle');
       const tags = parseTags();
       let lastAdded: LibraryItem | null = null;
 
-      for (const file of Array.from(files)) {
+      for (const file of selectedFiles) {
         const type = inferItemType(file);
         if (!type) {
           setError(`Unsupported file format: ${file.name}`);
@@ -73,6 +102,7 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
         let isScanned = false;
         let preferCanvas = false;
         let totalUnits: number | undefined = type === 'md' || type === 'html' ? 1 : undefined;
+        let coverUri: string | undefined;
 
         if (type === 'pdf') {
           try {
@@ -82,6 +112,13 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
             const profile = await detectPdfProfile(pdf);
             isScanned = profile.isScanned;
             preferCanvas = profile.preferCanvas;
+            try {
+              const p1 = await renderPdfPageCanvas(pdf, 1, 420);
+              coverUri = await saveCanvasCoverThumbnail(itemId, p1, 280);
+            } catch {
+              // Non-fatal if cover render fails
+            }
+            pdf.destroy();
           } catch {
             // Defer detection if worker/parse hits an edge case
           }
@@ -93,6 +130,7 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
           title: cleanTitleFromFilename(file.name),
           type,
           fileUriOrUrl: uri,
+          coverUri,
           mimeType: file.type,
           fileSize: file.size,
           tags,
@@ -108,8 +146,17 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
         if (type === 'pdf') {
           await db.readerStates.put({
             ...DEFAULT_READER_STATE,
+            theme: activeTheme,
+            autoCrop: true,
             itemId,
             epaperMode: preferCanvas ? 'canvas' : 'reflow',
+          });
+        } else if (type === 'md' || type === 'html' || type === 'book-capture') {
+          await db.readerStates.put({
+            ...DEFAULT_READER_STATE,
+            theme: activeTheme,
+            autoCrop: true,
+            itemId,
           });
         }
         lastAdded = item;
@@ -137,6 +184,7 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
         setError('Please enter a valid YouTube link or 11-character video ID.');
         return;
       }
+      const startSec = parseYouTubeStartSeconds(ytUrl);
       const now = Date.now();
       const item: LibraryItem = {
         id: createId('yt'),
@@ -146,7 +194,7 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
         fileUriOrUrl: `https://www.youtube.com/watch?v=${meta.videoId}`,
         tags: parseTags(),
         progress: 0,
-        lastUnit: 0,
+        lastUnit: startSec,
         createdAt: now,
         lastOpenedAt: now,
       };
@@ -162,31 +210,33 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[1px] p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[1px] p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg bg-[#F4F1EA] border border-[#DDD7CB] rounded-2xl shadow-xl overflow-hidden"
+        className="w-full max-w-lg bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] border border-[var(--inkly-border)] rounded-2xl shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[#DDD7CB]">
-          <h2 className="font-serif text-lg font-semibold text-[#222222]">Add to Inkly</h2>
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--inkly-border)]">
+          <h2 className="font-serif text-lg font-semibold">Add to Inkly</h2>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-[#6B6860] hover:bg-[#ECE8DF] hover:text-[#222222]"
+            aria-label="Close add dialog"
+            className="p-1.5 rounded-lg text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)] hover:text-[var(--inkly-ink)]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Mode Tabs */}
-        <div className="flex border-b border-[#DDD7CB] px-5 gap-4 text-xs font-medium">
+        <div className="flex border-b border-[var(--inkly-border)] px-5 gap-4 text-xs font-medium">
           <button
             type="button"
             onClick={() => setTab('file')}
             className={`py-3 border-b-2 transition-colors ${
-              tab === 'file' ? 'border-[#222222] text-[#222222]' : 'border-transparent text-[#6B6860]'
+              tab === 'file'
+                ? 'border-[var(--inkly-ink)] text-[var(--inkly-ink)]'
+                : 'border-transparent text-[var(--inkly-muted)]'
             }`}
           >
             Local File
@@ -195,7 +245,9 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
             type="button"
             onClick={() => setTab('youtube')}
             className={`py-3 border-b-2 transition-colors ${
-              tab === 'youtube' ? 'border-[#222222] text-[#222222]' : 'border-transparent text-[#6B6860]'
+              tab === 'youtube'
+                ? 'border-[var(--inkly-ink)] text-[var(--inkly-ink)]'
+                : 'border-transparent text-[var(--inkly-muted)]'
             }`}
           >
             YouTube Video
@@ -206,7 +258,7 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
               onClose();
               onSwitchToCapture();
             }}
-            className="py-3 border-b-2 border-transparent text-[#6B6860] hover:text-[#222222] inline-flex items-center gap-1.5 ml-auto"
+            className="py-3 border-b-2 border-transparent text-[var(--inkly-muted)] hover:text-[var(--inkly-ink)] inline-flex items-center gap-1.5 ml-auto"
           >
             <Camera className="w-3.5 h-3.5" />
             Physical Capture
@@ -214,9 +266,8 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
         </div>
 
         <div className="p-5 space-y-4">
-          {/* Shared Flat Tags Input */}
           <div>
-            <label className="block text-xs font-medium text-[#6B6860] mb-1">
+            <label className="block text-xs font-medium text-[var(--inkly-muted)] mb-1">
               Shelves / Tags (comma-separated)
             </label>
             <input
@@ -224,7 +275,7 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
               value={tagsInput}
               onChange={(e) => setTagsInput(e.target.value)}
               placeholder="e.g. Hindi Lit, Philosophy, Lectures"
-              className="w-full px-3 py-2 text-sm bg-[#ECE8DF]/60 border border-[#DDD7CB] rounded-lg focus:outline-none focus:border-[#222222]"
+              className="w-full px-3 py-2 text-sm bg-[var(--inkly-surface)] border border-[var(--inkly-border)] rounded-lg focus:outline-none focus:border-[var(--inkly-ink)]"
             />
           </div>
 
@@ -243,31 +294,37 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
               onClick={() => fileInputRef.current?.click()}
               className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-colors ${
                 dragActive
-                  ? 'border-[#222222] bg-[#ECE8DF]'
-                  : 'border-[#DDD7CB] hover:border-[#BDB6A8] bg-[#ECE8DF]/30'
+                  ? 'border-[var(--inkly-ink)] bg-[var(--inkly-surface)]'
+                  : 'border-[var(--inkly-border)] hover:border-[var(--inkly-muted)] bg-[var(--inkly-surface)]/40'
               }`}
             >
               <input
                 ref={fileInputRef}
+                data-testid="add-file-input"
                 type="file"
                 multiple
-                accept=".pdf,.md,.markdown,.txt,.html,.htm,audio/*,video/*"
-                onChange={(e) => handleFiles(e.target.files)}
+                accept={
+                  Capacitor.isNativePlatform()
+                    ? '*/*'
+                    : '.pdf,.md,.markdown,.txt,.html,.htm,audio/*,video/*'
+                }
+                onChange={(e) => {
+                  handleFiles(Array.from(e.target.files ?? []));
+                  e.target.value = '';
+                }}
                 className="hidden"
               />
               {busy ? (
-                <div className="flex flex-col items-center gap-2 text-sm text-[#6B6860]">
-                  <Loader2 className="w-6 h-6 animate-spin text-[#222222]" />
+                <div className="flex flex-col items-center gap-2 text-sm text-[var(--inkly-muted)]">
+                  <Loader2 className="w-6 h-6 animate-spin text-[var(--inkly-ink)]" />
                   <span>Indexing locally...</span>
                 </div>
               ) : (
                 <div className="space-y-2">
-                  <FileUp className="w-7 h-7 mx-auto text-[#222222]" />
-                  <p className="text-sm font-medium text-[#222222]">
-                    Drop files here or click to browse
-                  </p>
-                  <p className="text-xs text-[#6B6860]">
-                    Supports `.pdf`, `.md`, `.html`, audio (`.mp3`, `.wav`, `.m4a`), and video (`.mp4`, `.webm`)
+                  <FileUp className="w-7 h-7 mx-auto" />
+                  <p className="text-sm font-medium">Drop files here or click to browse</p>
+                  <p className="text-xs text-[var(--inkly-muted)]">
+                    Supports `.pdf`, `.md`, `.txt`, `.html`, audio (`.mp3`, `.wav`, `.m4a`), and video (`.mp4`, `.webm`)
                   </p>
                 </div>
               )}
@@ -275,7 +332,7 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
           ) : (
             <form onSubmit={handleAddYouTube} className="space-y-3">
               <div>
-                <label className="block text-xs font-medium text-[#6B6860] mb-1">
+                <label className="block text-xs font-medium text-[var(--inkly-muted)] mb-1">
                   YouTube URL or Video ID
                 </label>
                 <input
@@ -284,11 +341,11 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
                   value={ytUrl}
                   onChange={(e) => setYtUrl(e.target.value)}
                   placeholder="https://www.youtube.com/watch?v=..."
-                  className="w-full px-3 py-2 text-sm bg-[#ECE8DF]/60 border border-[#DDD7CB] rounded-lg focus:outline-none focus:border-[#222222]"
+                  className="w-full px-3 py-2 text-sm bg-[var(--inkly-surface)] border border-[var(--inkly-border)] rounded-lg focus:outline-none focus:border-[var(--inkly-ink)]"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#6B6860] mb-1">
+                <label className="block text-xs font-medium text-[var(--inkly-muted)] mb-1">
                   Custom Title (optional — fetched via oEmbed if left blank)
                 </label>
                 <input
@@ -296,13 +353,13 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
                   value={ytTitle}
                   onChange={(e) => setYtTitle(e.target.value)}
                   placeholder="Lecture title"
-                  className="w-full px-3 py-2 text-sm bg-[#ECE8DF]/60 border border-[#DDD7CB] rounded-lg focus:outline-none focus:border-[#222222]"
+                  className="w-full px-3 py-2 text-sm bg-[var(--inkly-surface)] border border-[var(--inkly-border)] rounded-lg focus:outline-none focus:border-[var(--inkly-ink)]"
                 />
               </div>
               <button
                 type="submit"
                 disabled={busy}
-                className="w-full py-2.5 text-sm font-medium bg-[#222222] text-[#F4F1EA] rounded-lg hover:bg-[#333333] disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                className="w-full py-2.5 text-sm font-medium bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-lg hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-2"
               >
                 {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Youtube className="w-4 h-4" />}
                 Save YouTube Item
@@ -311,7 +368,10 @@ export function AddModal({ isOpen, onClose, onAdded, onSwitchToCapture }: AddMod
           )}
 
           {error && (
-            <p role="alert" className="text-xs text-red-800 bg-red-900/10 border border-red-900/20 rounded-lg px-3 py-2">
+            <p
+              role="alert"
+              className="text-xs text-red-700 bg-red-900/10 border border-red-900/20 rounded-lg px-3 py-2"
+            >
               {error}
             </p>
           )}

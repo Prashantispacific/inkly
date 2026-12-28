@@ -3,3 +3,6 @@ dist/
 android/
 .env*
 *.local
+playwright-report/
+test-results/
+coverage/

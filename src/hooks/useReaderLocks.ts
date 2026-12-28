@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
+import { ScreenOrientation } from '@capacitor/screen-orientation';
 
 interface WakeLockSentinelLike {
   release(): Promise<void>;
@@ -53,24 +54,11 @@ export function useReaderLocks(opts: {
 
   // Orientation Lock (Capacitor ScreenOrientation or Web Screen Orientation API)
   useEffect(() => {
-    const win = window as unknown as {
-      Capacitor?: {
-        Plugins?: {
-          ScreenOrientation?: {
-            lock: (o: { orientation: string }) => Promise<void>;
-            unlock: () => Promise<void>;
-          };
-        };
-      };
-    };
-
-    const nativeOrientation = Capacitor.isNativePlatform()
-      ? win.Capacitor?.Plugins?.ScreenOrientation
-      : undefined;
+    const isNative = Capacitor.isNativePlatform();
 
     if (opts.lockOrientation === 'none') {
-      if (nativeOrientation) {
-        nativeOrientation.unlock().catch(() => undefined);
+      if (isNative) {
+        ScreenOrientation.unlock().catch(() => undefined);
       } else {
         try {
           (screen.orientation as unknown as { unlock?: () => void })?.unlock?.();
@@ -81,8 +69,8 @@ export function useReaderLocks(opts: {
       return;
     }
 
-    if (nativeOrientation) {
-      nativeOrientation.lock({ orientation: opts.lockOrientation }).catch(() => undefined);
+    if (isNative) {
+      ScreenOrientation.lock({ orientation: opts.lockOrientation }).catch(() => undefined);
     } else {
       try {
         const lockFn = (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock;

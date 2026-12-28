@@ -14,11 +14,12 @@ import {
   db,
   type AnchorMeta,
   type AnchorType,
+  type HighlightColor,
   type LibraryItem,
   type Note,
   type NoteKind,
 } from '../../db/schema';
-import { renderSafeMarkdown } from '../../engines/docEngine';
+import { HIGHLIGHT_COLORS, renderNoteMarkdown } from '../../engines/docEngine';
 import { exportItemNotesAsMarkdown } from '../../utils/exportNotes';
 import { createId, formatRelativeDate } from '../../utils/formatters';
 
@@ -41,6 +42,7 @@ interface NoteSheetProps {
   onClearPending: () => void;
   onRequestDropPin: () => void;
   onJumpToNote: (note: Note) => void;
+  onDeleteNote?: (note: Note) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -55,10 +57,12 @@ export function NoteSheet({
   onClearPending,
   onRequestDropPin,
   onJumpToNote,
+  onDeleteNote,
   onClose,
 }: NoteSheetProps) {
   const [content, setContent] = useState('');
   const [filterScope, setFilterScope] = useState<'page' | 'all'>('all');
+  const [sortOrder, setSortOrder] = useState<'recent' | 'anchor'>('recent');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
 
@@ -81,7 +85,7 @@ export function NoteSheet({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!content.trim() && activeAnchor.kind !== 'bookmark') return;
+    if (!content.trim() && activeAnchor.kind !== 'bookmark' && activeAnchor.kind !== 'highlight') return;
 
     const now = Date.now();
     await db.notes.put({
@@ -92,12 +96,21 @@ export function NoteSheet({
       anchorValue: activeAnchor.anchorValue,
       anchorMeta: activeAnchor.anchorMeta,
       contextLabel: activeAnchor.contextLabel,
-      content: content.trim() || 'Bookmarked page',
+      content:
+        content.trim() ||
+        (activeAnchor.kind === 'bookmark' ? 'Bookmarked page' : ''),
       createdAt: now,
       updatedAt: now,
     });
     setContent('');
     onClearPending();
+  };
+
+  const handleRecolorHighlight = async (note: Note, color: HighlightColor) => {
+    await db.notes.update(note.id, {
+      anchorMeta: { ...note.anchorMeta, color },
+      updatedAt: Date.now(),
+    });
   };
 
   const handleSaveEdit = async (noteId: string) => {
@@ -111,6 +124,14 @@ export function NoteSheet({
     setEditDraft('');
   };
 
+  const handleDelete = async (note: Note) => {
+    if (onDeleteNote) {
+      await onDeleteNote(note);
+    } else {
+      await db.notes.delete(note.id);
+    }
+  };
+
   const sortedNotes = [...notes]
     .filter((n) => {
       if (filterScope === 'all') return true;
@@ -118,7 +139,17 @@ export function NoteSheet({
         n.anchorMeta?.page ?? (n.anchorType === 'page' ? Number(n.anchorValue) : undefined);
       return notePage === currentPage;
     })
-    .sort((a, b) => b.createdAt - a.createdAt);
+    .sort((a, b) => {
+      if (sortOrder === 'anchor') {
+        const pa = a.anchorMeta?.page ?? (a.anchorType === 'page' ? Number(a.anchorValue) : 0);
+        const pb = b.anchorMeta?.page ?? (b.anchorType === 'page' ? Number(b.anchorValue) : 0);
+        if (pa !== pb) return pa - pb;
+        const sa = a.anchorMeta?.scrollPercent ?? 0;
+        const sb = b.anchorMeta?.scrollPercent ?? 0;
+        if (sa !== sb) return sa - sb;
+      }
+      return b.createdAt - a.createdAt;
+    });
 
   const renderAnchorIcon = (note: Note) => {
     if (note.kind === 'bookmark') return <Bookmark className="w-3 h-3" />;
@@ -129,24 +160,26 @@ export function NoteSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[1px]"
       onClick={onClose}
     >
       <aside
         aria-label="Book notes"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md h-full bg-[#F4F1EA] text-[#222222] border-l border-[#DDD7CB] shadow-2xl flex flex-col"
+        className="w-full max-w-md h-full bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] border-l border-[var(--inkly-border)] shadow-2xl flex flex-col"
       >
-        <div className="flex items-center justify-between gap-2 px-4 py-3.5 border-b border-[#DDD7CB]">
+        <div className="flex items-center justify-between gap-2 px-4 py-3.5 border-b border-[var(--inkly-border)]">
           <div className="min-w-0">
             <h2 className="font-serif text-base font-semibold truncate">{item.title}</h2>
-            <p className="text-[11px] font-mono text-[#6B6860]">{notes.length} anchored notes</p>
+            <p className="text-[11px] font-mono text-[var(--inkly-muted)]">
+              {notes.length} anchored {notes.length === 1 ? 'note' : 'notes'}
+            </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => exportItemNotesAsMarkdown(item.id)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-[#DDD7CB] rounded-lg hover:bg-[#ECE8DF] whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-[var(--inkly-border)] rounded-lg hover:bg-[var(--inkly-surface)] whitespace-nowrap"
               title="Export Book Notes as .md"
             >
               <Download className="w-3.5 h-3.5" />
@@ -155,7 +188,7 @@ export function NoteSheet({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-[#6B6860] hover:bg-[#ECE8DF]"
+              className="p-1.5 rounded-lg text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]"
               aria-label="Close notes"
             >
               <X className="w-4 h-4" />
@@ -164,11 +197,14 @@ export function NoteSheet({
         </div>
 
         {/* Composer */}
-        <form onSubmit={handleSave} className="p-4 border-b border-[#DDD7CB] bg-[#ECE8DF]/40 space-y-2.5">
+        <form
+          onSubmit={handleSave}
+          className="p-4 border-b border-[var(--inkly-border)] bg-[var(--inkly-surface)]/60 space-y-2.5"
+        >
           <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 font-mono text-[#222222] bg-[#ECE8DF] px-2 py-0.5 rounded border border-[#DDD7CB]">
-              {activeAnchor.anchorType === 'pin' && <MapPin className="w-3 h-3" />}
-              {activeAnchor.anchorType === 'text' && <Quote className="w-3 h-3" />}
+            <span className="inline-flex items-center gap-1.5 font-mono bg-[var(--inkly-elevated)] px-2 py-0.5 rounded border border-[var(--inkly-border)]">
+              {activeAnchor.anchorType === 'pin' && <MapPin className="w-3 h-3 text-[var(--inkly-accent)]" />}
+              {activeAnchor.anchorType === 'text' && <Quote className="w-3 h-3 text-[var(--inkly-accent)]" />}
               {activeAnchor.contextLabel}
             </span>
 
@@ -180,7 +216,7 @@ export function NoteSheet({
                     onClose();
                     onRequestDropPin();
                   }}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border border-[#222222]/30 text-[#222222] hover:bg-[#ECE8DF]"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border border-[var(--inkly-border)] hover:bg-[var(--inkly-elevated)]"
                 >
                   <MapPin className="w-3 h-3" />
                   Tap Page to Pin
@@ -190,7 +226,7 @@ export function NoteSheet({
                 <button
                   type="button"
                   onClick={onClearPending}
-                  className="text-[11px] text-[#6B6860] hover:text-[#222222]"
+                  className="text-[11px] text-[var(--inkly-muted)] hover:text-[var(--inkly-ink)]"
                 >
                   Reset
                 </button>
@@ -199,7 +235,7 @@ export function NoteSheet({
           </div>
 
           {activeAnchor.anchorMeta?.quote && (
-            <blockquote className="text-xs italic text-[#6B6860] border-l-2 border-[#222222]/40 pl-2.5 line-clamp-3">
+            <blockquote className="text-xs italic text-[var(--inkly-muted)] border-l-2 border-[var(--inkly-accent)] pl-2.5 line-clamp-3">
               “{activeAnchor.anchorMeta.quote}”
             </blockquote>
           )}
@@ -209,47 +245,62 @@ export function NoteSheet({
             value={content}
             onChange={(e) => setContent(e.target.value)}
             placeholder="Write a margin note (Markdown supported)..."
-            className="w-full px-3 py-2 text-sm bg-[#F4F1EA] border border-[#DDD7CB] rounded-lg focus:outline-none focus:border-[#222222] resize-none"
+            className="w-full px-3 py-2 text-sm bg-[var(--inkly-bg)] text-[var(--inkly-ink)] border border-[var(--inkly-border)] rounded-lg focus:outline-none focus:border-[var(--inkly-ink)] resize-none"
           />
 
           <div className="flex justify-end">
             <button
               type="submit"
-              className="px-3.5 py-1.5 text-xs font-medium bg-[#222222] text-[#F4F1EA] rounded-lg hover:bg-[#333333]"
+              className="px-3.5 py-1.5 text-xs font-medium bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-lg hover:opacity-90"
             >
               Anchor Note
             </button>
           </div>
         </form>
 
-        {/* Scope Filter */}
-        {(item.type === 'pdf' || item.type === 'book-capture') && (
-          <div className="flex items-center gap-2 px-4 py-2 border-b border-[#DDD7CB] text-xs">
-            <button
-              type="button"
-              onClick={() => setFilterScope('all')}
-              className={`px-2.5 py-1 rounded ${
-                filterScope === 'all' ? 'bg-[#222222] text-[#F4F1EA]' : 'text-[#6B6860]'
-              }`}
-            >
-              All Book ({notes.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setFilterScope('page')}
-              className={`px-2.5 py-1 rounded ${
-                filterScope === 'page' ? 'bg-[#222222] text-[#F4F1EA]' : 'text-[#6B6860]'
-              }`}
-            >
-              This Page (p. {currentPage})
-            </button>
+        {/* Scope & Sort Bar */}
+        <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-[var(--inkly-border)] text-xs">
+          <div className="flex items-center gap-1.5">
+            {(item.type === 'pdf' || item.type === 'book-capture') && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setFilterScope('all')}
+                  className={`px-2.5 py-1 rounded ${
+                    filterScope === 'all'
+                      ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)]'
+                      : 'text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]'
+                  }`}
+                >
+                  All ({notes.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilterScope('page')}
+                  className={`px-2.5 py-1 rounded ${
+                    filterScope === 'page'
+                      ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)]'
+                      : 'text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]'
+                  }`}
+                >
+                  p. {currentPage}
+                </button>
+              </>
+            )}
           </div>
-        )}
+          <button
+            type="button"
+            onClick={() => setSortOrder((s) => (s === 'recent' ? 'anchor' : 'recent'))}
+            className="text-[11px] font-mono text-[var(--inkly-muted)] hover:text-[var(--inkly-ink)]"
+          >
+            Sort: {sortOrder === 'recent' ? 'Recent' : 'Page Order'}
+          </button>
+        </div>
 
         {/* Notes List */}
         <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
           {sortedNotes.length === 0 ? (
-            <p className="text-sm text-[#6B6860] italic py-8 text-center">
+            <p className="text-sm text-[var(--inkly-muted)] italic py-8 text-center">
               No notes here yet. Tap “Tap Page to Pin”, long-press a page, or select text to anchor a thought.
             </p>
           ) : (
@@ -261,8 +312,8 @@ export function NoteSheet({
                   key={note.id}
                   className={`border rounded-xl p-3 space-y-1.5 transition-colors ${
                     highlighted
-                      ? 'border-[#222222] bg-[#ECE8DF]'
-                      : 'border-[#DDD7CB] bg-[#F4F1EA] hover:bg-[#ECE8DF]/40'
+                      ? 'border-[var(--inkly-accent)] bg-[var(--inkly-surface)]'
+                      : 'border-[var(--inkly-border)] bg-[var(--inkly-bg)] hover:bg-[var(--inkly-surface)]/50'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -274,14 +325,32 @@ export function NoteSheet({
                           onClose();
                         }
                       }}
-                      className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-[#ECE8DF] border border-[#DDD7CB] text-[#222222] hover:bg-[#DDD7CB]/60"
+                      className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--inkly-surface)] border border-[var(--inkly-border)] hover:border-[var(--inkly-ink)]"
                       title="Jump to anchored location"
                     >
                       {renderAnchorIcon(note)}
                       {note.contextLabel}
                     </button>
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] text-[#6B6860]">
+                      {note.kind === 'highlight' && (
+                        <div className="inline-flex items-center gap-1 mr-1">
+                          {(Object.keys(HIGHLIGHT_COLORS) as HighlightColor[]).map((c) => (
+                            <button
+                              key={c}
+                              type="button"
+                              aria-label={`Set highlight color ${HIGHLIGHT_COLORS[c].label}`}
+                              onClick={() => handleRecolorHighlight(note, c)}
+                              style={{ backgroundColor: HIGHLIGHT_COLORS[c].swatch }}
+                              className={`w-3 h-3 rounded-full transition-transform ${
+                                (note.anchorMeta?.color || 'amber') === c
+                                  ? 'ring-2 ring-offset-1 ring-[var(--inkly-ink)] scale-110'
+                                  : 'opacity-55 hover:opacity-100'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      <span className="text-[11px] text-[var(--inkly-muted)]">
                         {formatRelativeDate(note.createdAt)}
                       </span>
                       <button
@@ -290,23 +359,25 @@ export function NoteSheet({
                           setEditingId(note.id);
                           setEditDraft(note.content);
                         }}
-                        className="p-1 text-[#6B6860] hover:text-[#222222]"
+                        className="p-1 text-[var(--inkly-muted)] hover:text-[var(--inkly-ink)]"
                         title="Edit note"
+                        aria-label="Edit note"
                       >
                         <Pencil className="w-3 h-3" />
                       </button>
                       <button
                         type="button"
-                        onClick={() => db.notes.delete(note.id)}
-                        className="p-1 text-[#6B6860] hover:text-red-800"
+                        onClick={() => handleDelete(note)}
+                        className="p-1 text-[var(--inkly-muted)] hover:text-red-700"
                         title="Delete note"
+                        aria-label="Delete note"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
                     </div>
                   </div>
                   {note.anchorMeta?.quote && (
-                    <p className="text-xs italic text-[#6B6860] border-l-2 border-[#DDD7CB] pl-2">
+                    <p className="text-xs italic text-[var(--inkly-muted)] border-l-2 border-[var(--inkly-border)] pl-2">
                       “{note.anchorMeta.quote}”
                     </p>
                   )}
@@ -316,30 +387,34 @@ export function NoteSheet({
                         rows={3}
                         value={editDraft}
                         onChange={(e) => setEditDraft(e.target.value)}
-                        className="w-full px-2.5 py-1.5 text-sm bg-white/70 border border-[#222222]/40 rounded-lg focus:outline-none"
+                        className="w-full px-2.5 py-1.5 text-sm bg-[var(--inkly-surface)] border border-[var(--inkly-border)] rounded-lg focus:outline-none focus:border-[var(--inkly-ink)]"
                       />
                       <div className="flex justify-end gap-1.5">
                         <button
                           type="button"
                           onClick={() => setEditingId(null)}
-                          className="px-2.5 py-1 text-xs text-[#6B6860]"
+                          className="px-2.5 py-1 text-xs text-[var(--inkly-muted)]"
                         >
                           Cancel
                         </button>
                         <button
                           type="button"
                           onClick={() => handleSaveEdit(note.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs bg-[#222222] text-[#F4F1EA] rounded-md"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-md"
                         >
                           <Check className="w-3 h-3" /> Save
                         </button>
                       </div>
                     </div>
-                  ) : (
+                  ) : note.content ? (
                     <div
-                      className="inkly-prose text-sm text-[#222222] leading-relaxed [&>p]:mb-1.5 [&>p:last-child]:mb-0"
-                      dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(note.content) }}
+                      className="inkly-prose text-sm leading-relaxed [&>p]:mb-1.5 [&>p:last-child]:mb-0"
+                      dangerouslySetInnerHTML={{ __html: renderNoteMarkdown(note.content) }}
                     />
+                  ) : (
+                    <p className="text-[11px] font-mono text-[var(--inkly-muted)]">
+                      Highlighted passage
+                    </p>
                   )}
                 </div>
               );

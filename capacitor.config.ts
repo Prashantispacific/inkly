@@ -7,6 +7,10 @@ const config: CapacitorConfig = {
   server: {
     androidScheme: 'https',
   },
+  android: {
+    adjustMarginsForEdgeToEdge: 'force',
+    backgroundColor: '#F4F1EA',
+  },
   plugins: {
     SplashScreen: {
       launchShowDuration: 0,
