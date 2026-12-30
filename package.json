@@ -2,6 +2,7 @@
   "name": "inkly",
   "private": true,
   "version": "1.0.0",
+  "license": "MIT",
   "description": "Local-first, minimalist personal library for distraction-free reading, media playback, and permanently anchored notes.",
   "type": "module",
   "scripts": {
