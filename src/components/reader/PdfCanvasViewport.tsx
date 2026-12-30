@@ -71,6 +71,10 @@ export function PdfCanvasViewport({
   const textLayerHostRef = useRef<HTMLDivElement | null>(null);
   const highlightsRef = useRef<Note[]>(highlightsForCurrentPage);
   highlightsRef.current = highlightsForCurrentPage;
+  const coverUriRef = useRef(item.coverUri);
+  coverUriRef.current = item.coverUri;
+  const onCoverGeneratedRef = useRef(onCoverGenerated);
+  onCoverGeneratedRef.current = onCoverGenerated;
 
   const [rendering, setRendering] = useState(false);
   const [renderedMeta, setRenderedMeta] = useState<RenderedMeta | null>(null);
@@ -246,8 +250,8 @@ export function PdfCanvasViewport({
             pageCache.setRawPage(item.id, safePage, rawCanvas, renderBucketWidth);
           }
 
-          if (safePage === 1 && !item.coverUri && onCoverGenerated) {
-            onCoverGenerated(rawCanvas);
+          if (safePage === 1 && !coverUriRef.current && onCoverGeneratedRef.current) {
+            onCoverGeneratedRef.current(rawCanvas);
           }
 
           let processed = pageCache.getProcessedPage(cacheKey);
@@ -388,7 +392,6 @@ export function PdfCanvasViewport({
   }, [
     item.id,
     item.type,
-    item.coverUri,
     pdfDoc,
     capturedPages,
     currentPage,
@@ -402,7 +405,6 @@ export function PdfCanvasViewport({
     readerState.autoCrop,
     readerState.splitSpread,
     readerState.spreadSide,
-    onCoverGenerated,
     syncTextLayer,
   ]);
 
@@ -726,7 +728,7 @@ export function PdfCanvasViewport({
   return (
     <div
       ref={scrollContainerRef}
-      className="w-full flex-1 overflow-auto px-0 sm:px-4 py-0 sm:py-2"
+      className="w-full h-full flex-1 overflow-auto flex px-0 sm:px-4 py-0 sm:py-3"
     >
       <div
         ref={pageSurfaceRef}
@@ -740,12 +742,13 @@ export function PdfCanvasViewport({
         style={{
           width: `${displayWidth}px`,
           touchAction: highlightPenMode ? 'none' : undefined,
+          boxShadow: 'var(--inkly-cover-shadow)',
           transform: livePinch ? `scale(${livePinch.scale})` : undefined,
           transformOrigin: livePinch
             ? `${livePinch.originX}px ${livePinch.originY}px`
             : undefined,
         }}
-        className={`relative mx-auto border-0 sm:border sm:border-[var(--inkly-border)]/70 sm:rounded-md overflow-hidden transition-opacity duration-150 ${
+        className={`relative m-auto shrink-0 border-0 sm:border sm:border-[var(--inkly-border)]/70 sm:rounded-md overflow-hidden transition-opacity duration-150 ${
           pinDropMode || highlightPenMode
             ? 'cursor-crosshair ring-2 ring-[var(--inkly-accent)]'
             : ''

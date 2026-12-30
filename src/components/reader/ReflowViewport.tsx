@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { Note, ReaderFont } from '../../db/schema';
 import { applyHighlightsToElement } from '../../engines/docEngine';
 import type { ReflowBlock } from '../../engines/pdfEngine';
@@ -11,6 +11,7 @@ interface ReflowViewportProps {
   hasBrokenUnicode?: boolean;
   pageNotes: Note[];
   currentPage: number;
+  totalPages?: number;
   fontFamily: ReaderFont;
   fontSize: number;
   lineHeight: number;
@@ -19,7 +20,9 @@ interface ReflowViewportProps {
   initialScrollProgress?: number;
   focusedNoteId?: string | null;
   scrollToElementId?: string | null;
+  scrollToSearch?: { query: string; occurrence: number; nonce: number } | null;
   onFocusNote: (noteId: string) => void;
+  onTurnPage?: (delta: number) => void;
   onSwitchToCanvas?: () => void;
   onInitialScrollRestored?: () => void;
 }
@@ -31,6 +34,7 @@ export function ReflowViewport({
   hasBrokenUnicode = false,
   pageNotes,
   currentPage,
+  totalPages = 1,
   fontFamily,
   fontSize,
   lineHeight,
@@ -39,7 +43,9 @@ export function ReflowViewport({
   initialScrollProgress = 0,
   focusedNoteId,
   scrollToElementId,
+  scrollToSearch,
   onFocusNote,
+  onTurnPage,
   onSwitchToCanvas,
   onInitialScrollRestored,
 }: ReflowViewportProps) {
@@ -111,6 +117,38 @@ export function ReflowViewport({
       target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }, [scrollToElementId]);
+
+  // Scroll to search match in Markdown
+  useEffect(() => {
+    if (!scrollToSearch || !articleRef.current) return;
+    const needle = scrollToSearch.query.trim().toLowerCase();
+    if (!needle) return;
+    const walker = document.createTreeWalker(articleRef.current, NodeFilter.SHOW_TEXT);
+    let node: Node | null = walker.nextNode();
+    let count = 0;
+    while (node) {
+      const txt = node.textContent || '';
+      const low = txt.toLowerCase();
+      let pos = 0;
+      while (pos < low.length) {
+        const found = low.indexOf(needle, pos);
+        if (found === -1) break;
+        if (count === scrollToSearch.occurrence) {
+          const range = document.createRange();
+          range.setStart(node, found);
+          range.setEnd(node, found + needle.length);
+          node.parentElement?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          return;
+        }
+        count++;
+        pos = found + needle.length;
+      }
+      node = walker.nextNode();
+    }
+  }, [scrollToSearch]);
 
   const handleContainerClick = (e: React.MouseEvent<HTMLElement>) => {
     const target = e.target as HTMLElement;
@@ -196,9 +234,46 @@ export function ReflowViewport({
           )}
         </div>
       ) : (
-        reflowBlocks.map((b, i) =>
-          b.type === 'heading' ? <h2 key={i}>{b.text}</h2> : <p key={i}>{b.text}</p>
-        )
+        <>
+          <div className="mb-5 pb-2 border-b border-[var(--inkly-border)] flex items-center justify-between text-[11px] font-mono text-[var(--inkly-muted)]">
+            <span>Smart Reflow</span>
+            <span>
+              Page {currentPage}
+              {totalPages > 1 ? ` of ${totalPages}` : ''}
+            </span>
+          </div>
+          {reflowBlocks.map((b, i) =>
+            b.type === 'heading' ? <h2 key={i}>{b.text}</h2> : <p key={i}>{b.text}</p>
+          )}
+          {onTurnPage && totalPages > 1 && (
+            <div className="mt-10 pt-5 border-t border-[var(--inkly-border)] flex items-center justify-between gap-3 font-sans text-xs">
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTurnPage(-1);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)] disabled:opacity-35"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                Previous Page
+              </button>
+              <button
+                type="button"
+                disabled={currentPage >= totalPages}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTurnPage(1);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--inkly-ink)] text-[var(--inkly-bg)] hover:opacity-90 disabled:opacity-35"
+              >
+                Next Page
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </>
       )}
     </article>
   );

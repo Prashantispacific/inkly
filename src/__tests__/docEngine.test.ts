@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Note } from '../db/schema';
 import {
+  buildInteractiveHtmlDoc,
   buildSandboxedHtmlDoc,
   buildTextSelectionAnchorMeta,
   renderSafeMarkdown,
@@ -97,5 +98,14 @@ describe('Markdown & Sandboxed HTML Engine', () => {
     const hits = searchTextContent('One two three four quiet mind quiet room.', 'quiet');
     expect(hits).toHaveLength(2);
     expect(hits[0].snippet).toContain('quiet mind');
+  });
+
+  it('preserves original scripts/styles and injects safe bridge in interactive HTML mode', () => {
+    const raw = `<!DOCTYPE html><html><head><style>.box{color:teal}</style></head><body><div class="box">Hi</div><script>window.localStorage.setItem('k','v');</script></body></html>`;
+    const interactive = buildInteractiveHtmlDoc(raw);
+    expect(interactive).toContain('data-inkly-bridge="true"');
+    expect(interactive).toContain('.box{color:teal}');
+    expect(interactive).toContain("window.localStorage.setItem('k','v');");
+    expect(interactive).toContain('name="viewport"');
   });
 });

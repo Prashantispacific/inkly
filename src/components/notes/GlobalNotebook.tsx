@@ -14,6 +14,8 @@ import {
 } from 'lucide-react';
 import { db, type LibraryItem, type Note } from '../../db/schema';
 import { renderNoteMarkdown } from '../../engines/docEngine';
+import { HIGHLIGHT_COLORS } from '../../engines/docEngine';
+import { useBackHandler } from '../../hooks/useBackHandler';
 import { exportAllNotesAsMarkdown, exportItemNotesAsMarkdown } from '../../utils/exportNotes';
 import { formatRelativeDate } from '../../utils/formatters';
 
@@ -36,6 +38,8 @@ export function GlobalNotebook({
   const [itemFilter, setItemFilter] = useState<string>('all');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+
+  useBackHandler(Boolean(editingId), () => setEditingId(null), 300);
 
   const itemMap = useMemo(() => {
     const map = new Map<string, LibraryItem>();
@@ -290,11 +294,22 @@ export function GlobalNotebook({
                       </button>
                     </div>
                   </div>
-                ) : (
+                ) : note.content ? (
                   <div
                     className="inkly-prose text-sm leading-relaxed [&>p]:mb-1.5 [&>p:last-child]:mb-0"
                     dangerouslySetInnerHTML={{ __html: renderNoteMarkdown(note.content) }}
                   />
+                ) : (
+                  <p className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[var(--inkly-muted)]">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full inline-block"
+                      style={{
+                        backgroundColor:
+                          HIGHLIGHT_COLORS[note.anchorMeta?.color || 'amber'].swatch,
+                      }}
+                    />
+                    Highlighted passage
+                  </p>
                 )}
               </article>
             );

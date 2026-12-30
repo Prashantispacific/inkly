@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import type { Note, ReaderFont, ReaderTheme } from '../../db/schema';
 import {
+  buildInteractiveHtmlDoc,
   buildSandboxedHtmlDoc,
   buildTextSelectionAnchorMeta,
   buildThemeStyleCss,
@@ -9,8 +10,10 @@ import {
 import { clamp } from '../../utils/formatters';
 
 interface HtmlSandboxViewportProps {
+  itemId: string;
   rawHtml: string;
   title: string;
+  allowJs: boolean;
   notes: Note[];
   theme: ReaderTheme;
   fontFamily: ReaderFont;
@@ -21,6 +24,7 @@ interface HtmlSandboxViewportProps {
   initialScrollProgress?: number;
   focusedNoteId?: string | null;
   scrollToElementId?: string | null;
+  scrollToSearch?: { query: string; occurrence: number; nonce: number } | null;
   lockTouch: boolean;
   onTocExtracted: (toc: DocTocEntry[]) => void;
   onScrollProgress: (pct: number) => void;
@@ -31,8 +35,10 @@ interface HtmlSandboxViewportProps {
 }
 
 export function HtmlSandboxViewport({
+  itemId,
   rawHtml,
   title,
+  allowJs,
   notes,
   theme,
   fontFamily,
@@ -43,6 +49,7 @@ export function HtmlSandboxViewport({
   initialScrollProgress = 0,
   focusedNoteId,
   scrollToElementId,
+  scrollToSearch,
   lockTouch,
   onTocExtracted,
   onScrollProgress,
@@ -77,29 +84,67 @@ export function HtmlSandboxViewport({
     [notes]
   );
 
-  // Only rebuild srcDoc when rawHtml or text highlights change — NOT on font/theme changes
-  const { srcDoc, toc } = useMemo(
-    () => buildSandboxedHtmlDoc(rawHtml, initialStyleRef.current, textNotes),
-    [rawHtml, textNotes]
-  );
+  const safeDoc = useMemo(() => {
+    if (allowJs) return null;
+    return buildSandboxedHtmlDoc(rawHtml, initialStyleRef.current, textNotes);
+  }, [allowJs, rawHtml, textNotes]);
+
+  const interactiveSrcDoc = useMemo(() => {
+    if (!allowJs) return '';
+    return buildInteractiveHtmlDoc(rawHtml);
+  }, [allowJs, rawHtml]);
+
+  const srcDoc = allowJs ? interactiveSrcDoc : safeDoc?.srcDoc ?? '';
 
   useEffect(() => {
-    onTocExtracted(toc);
-  }, [toc, onTocExtracted]);
+    if (!allowJs && safeDoc) {
+      onTocExtracted(safeDoc.toc);
+    }
+  }, [allowJs, safeDoc, onTocExtracted]);
 
-  // Update live CSS variables inside the loaded iframe without reloading srcDoc (preserves scroll!)
+  // Reset initial restoration flag when switching JS mode or item
   useEffect(() => {
+    initialRestoredRef.current = false;
+  }, [itemId, allowJs]);
+
+  // Listen to bridge postMessages when in JS-enabled opaque-origin sandbox
+  useEffect(() => {
+    if (!allowJs) return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      const data = event.data as
+        | { type?: string; toc?: DocTocEntry[]; pct?: number; selection?: { quote: string; prefix?: string; suffix?: string; occurrenceIndex: number } | null; key?: string }
+        | undefined;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'inkly:toc' && Array.isArray(data.toc)) {
+        onTocExtracted(data.toc);
+      } else if (data.type === 'inkly:scroll' && typeof data.pct === 'number') {
+        lastScrollPctRef.current = data.pct;
+        onScrollProgress(clamp(data.pct, 0, 1));
+      } else if (data.type === 'inkly:selection') {
+        onTextSelected(data.selection ?? null);
+      } else if (data.type === 'inkly:key' && typeof data.key === 'string') {
+        onForwardKey(data.key);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [allowJs, onTocExtracted, onScrollProgress, onTextSelected, onForwardKey]);
+
+  // Update live CSS variables inside Clean Reader iframe without reloading srcDoc (preserves scroll!)
+  useEffect(() => {
+    if (allowJs) return;
     const doc = iframeRef.current?.contentDocument;
     if (!doc) return;
     const styleEl = doc.getElementById('inkly-theme-style');
     if (styleEl) {
       styleEl.textContent = buildThemeStyleCss(styleOpts);
     }
-  }, [styleOpts]);
+  }, [allowJs, styleOpts]);
 
   // Scroll & pulse focused highlight note
   useEffect(() => {
-    if (!focusedNoteId) return;
+    if (!focusedNoteId || allowJs) return;
     const doc = iframeRef.current?.contentDocument;
     if (!doc) return;
     const mark = doc.querySelector<HTMLElement>(
@@ -111,24 +156,92 @@ export function HtmlSandboxViewport({
       void mark.offsetWidth;
       mark.classList.add('inkly-pulse');
     }
-  }, [focusedNoteId]);
+  }, [focusedNoteId, allowJs]);
 
   // Scroll to TOC heading inside iframe
   useEffect(() => {
     if (!scrollToElementId) return;
+    if (allowJs) {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'inkly:scrollToElement', id: scrollToElementId },
+        '*'
+      );
+      return;
+    }
     const doc = iframeRef.current?.contentDocument;
     if (!doc) return;
     const target = doc.getElementById(scrollToElementId);
     if (target) {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
-  }, [scrollToElementId]);
+  }, [scrollToElementId, allowJs]);
+
+  // Scroll to search hit inside iframe
+  useEffect(() => {
+    if (!scrollToSearch) return;
+    if (allowJs) {
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          type: 'inkly:scrollToSearch',
+          query: scrollToSearch.query,
+          occurrence: scrollToSearch.occurrence,
+        },
+        '*'
+      );
+      return;
+    }
+    const doc = iframeRef.current?.contentDocument;
+    const win = iframeRef.current?.contentWindow;
+    if (!doc || !win || !doc.body) return;
+    const needle = scrollToSearch.query.trim().toLowerCase();
+    if (!needle) return;
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    let node: Node | null = walker.nextNode();
+    let count = 0;
+    while (node) {
+      const txt = node.textContent || '';
+      const low = txt.toLowerCase();
+      let pos = 0;
+      while (pos < low.length) {
+        const found = low.indexOf(needle, pos);
+        if (found === -1) break;
+        if (count === scrollToSearch.occurrence) {
+          const range = doc.createRange();
+          range.setStart(node, found);
+          range.setEnd(node, found + needle.length);
+          const rect = range.getBoundingClientRect();
+          win.scrollBy({ top: rect.top - (iframeRef.current?.clientHeight || 500) * 0.35, behavior: 'smooth' });
+          const sel = win.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          return;
+        }
+        count++;
+        pos = found + needle.length;
+      }
+      node = walker.nextNode();
+    }
+  }, [scrollToSearch, allowJs]);
 
   const handleLoad = () => {
     const frame = iframeRef.current;
-    const doc = frame?.contentDocument;
     const win = frame?.contentWindow;
-    if (!frame || !doc || !win) return;
+    if (!frame || !win) return;
+
+    const targetPct = initialRestoredRef.current ? lastScrollPctRef.current : initialScrollProgress;
+    initialRestoredRef.current = true;
+
+    if (allowJs) {
+      if (targetPct > 0.01) {
+        requestAnimationFrame(() => {
+          win.postMessage({ type: 'inkly:scrollToPct', pct: targetPct }, '*');
+        });
+      }
+      return;
+    }
+
+    const doc = frame.contentDocument;
+    if (!doc) return;
 
     // Ensure latest theme CSS applies immediately after srcDoc reload
     const styleEl = doc.getElementById('inkly-theme-style');
@@ -136,9 +249,6 @@ export function HtmlSandboxViewport({
       styleEl.textContent = buildThemeStyleCss(latestStyleRef.current);
     }
 
-    // Restore scroll position or jump straight to focused highlight mark
-    const targetPct = initialRestoredRef.current ? lastScrollPctRef.current : initialScrollProgress;
-    initialRestoredRef.current = true;
     const focusedMark = focusedNoteId
       ? doc.querySelector<HTMLElement>(
           `mark.inkly-highlight[data-note-id="${CSS.escape(focusedNoteId)}"]`
@@ -240,12 +350,17 @@ export function HtmlSandboxViewport({
 
   return (
     <iframe
+      key={`${itemId}:${allowJs ? 'js' : 'safe'}`}
       ref={iframeRef}
       title={title}
-      sandbox="allow-same-origin"
+      sandbox={
+        allowJs
+          ? 'allow-scripts allow-forms allow-popups allow-modals allow-downloads'
+          : 'allow-same-origin'
+      }
       srcDoc={srcDoc}
       onLoad={handleLoad}
-      className="w-full flex-1 min-h-[calc(100vh-6.5rem)] border-0"
+      className="w-full h-full flex-1 border-0 bg-transparent"
     />
   );
 }

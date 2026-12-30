@@ -12,7 +12,7 @@ import { readBinaryText, resetOpfsProbeCacheForTests, saveBinaryFile } from '../
 async function clearAll() {
   await db.transaction(
     'rw',
-    [db.items, db.capturedPages, db.readerStates, db.notes, db.blobs, db.appSettings],
+    [db.items, db.capturedPages, db.readerStates, db.notes, db.blobs, db.appSettings, db.wishlist],
     async () => {
       await db.items.clear();
       await db.capturedPages.clear();
@@ -20,6 +20,7 @@ async function clearAll() {
       await db.notes.clear();
       await db.blobs.clear();
       await db.appSettings.clear();
+      await db.wishlist.clear();
     }
   );
   resetOpfsProbeCacheForTests();
@@ -90,6 +91,16 @@ describe('Backup & Restore Service', () => {
       createdAt: 5,
       updatedAt: 5,
     });
+    await db.wishlist.put({
+      id: 'wish_1',
+      title: 'The Art of Doing Science and Engineering',
+      author: 'Richard Hamming',
+      format: 'epub',
+      priority: 'high',
+      tags: ['Science'],
+      createdAt: 10,
+      updatedAt: 10,
+    });
 
     const zipBytes = await buildFullArchiveZip();
     await clearAll();
@@ -102,7 +113,11 @@ describe('Backup & Restore Service', () => {
     expect(res.itemsImported).toBe(2);
     expect(res.notesImported).toBe(1);
     expect(res.capturesImported).toBe(1);
+    expect(res.wishlistImported).toBe(1);
     expect(res.missingBinaryCount).toBe(0);
+    expect((await db.wishlist.get('wish_1'))?.title).toBe(
+      'The Art of Doing Science and Engineering'
+    );
 
     const restoredMd = await db.items.get('md_1');
     expect(restoredMd?.missingBinary).toBe(false);

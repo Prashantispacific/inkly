@@ -26,6 +26,7 @@ import {
   readBinaryBlob,
   saveBinaryFile,
 } from '../../services/storageService';
+import { useBackHandler } from '../../hooks/useBackHandler';
 import { createId } from '../../utils/formatters';
 
 interface CaptureModalProps {
@@ -71,6 +72,8 @@ export function CaptureModal({
   const [processing, setProcessing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [stagedPages, setStagedPages] = useState<StagedPage[]>([]);
+
+  useBackHandler(isOpen, onClose, 250);
 
   stagedRef.current = stagedPages;
 

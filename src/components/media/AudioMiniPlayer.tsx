@@ -5,6 +5,7 @@ import { formatSeconds } from '../../utils/formatters';
 
 interface AudioMiniPlayerProps {
   offsetForReaderFooter?: boolean;
+  offsetForMobileNav?: boolean;
   onOpenFullAudio: (itemId: string) => void;
 }
 
@@ -12,6 +13,7 @@ const RATES = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 export function AudioMiniPlayer({
   offsetForReaderFooter = false,
+  offsetForMobileNav = false,
   onOpenFullAudio,
 }: AudioMiniPlayerProps) {
   const {
@@ -61,7 +63,11 @@ export function AudioMiniPlayer({
   return (
     <div
       className={`fixed ${
-        offsetForReaderFooter ? 'bottom-14' : 'bottom-3'
+        offsetForReaderFooter
+          ? 'bottom-14'
+          : offsetForMobileNav
+          ? 'bottom-16 md:bottom-3'
+          : 'bottom-3'
       } left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl space-y-2`}
     >
       {quickDraftOpen && (

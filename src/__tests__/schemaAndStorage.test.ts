@@ -22,7 +22,7 @@ import { ensureSeededLibrary, restoreSampleLibrary } from '../services/seedServi
 async function clearDb() {
   await db.transaction(
     'rw',
-    [db.items, db.capturedPages, db.readerStates, db.notes, db.blobs, db.appSettings],
+    [db.items, db.capturedPages, db.readerStates, db.notes, db.blobs, db.appSettings, db.wishlist],
     async () => {
       await db.items.clear();
       await db.capturedPages.clear();
@@ -30,6 +30,7 @@ async function clearDb() {
       await db.notes.clear();
       await db.blobs.clear();
       await db.appSettings.clear();
+      await db.wishlist.clear();
     }
   );
   localStorage.clear();

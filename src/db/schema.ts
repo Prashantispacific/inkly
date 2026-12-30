@@ -2,12 +2,29 @@ import Dexie, { type Table } from 'dexie';
 
 export type ItemType =
   | 'pdf'
+  | 'epub'
   | 'md'
   | 'html'
   | 'book-capture'
   | 'audio'
   | 'video'
   | 'yt';
+
+export type WishlistPriority = 'high' | 'medium' | 'low';
+export type WishlistFormat = ItemType | 'book' | 'article';
+
+export interface WishlistItem {
+  id: string;
+  title: string;
+  author?: string;
+  format?: WishlistFormat;
+  priority: WishlistPriority;
+  tags: string[]; // Shelves
+  sourceUrl?: string;
+  notes?: string;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export type AnchorType = 'page' | 'pin' | 'text' | 'timestamp';
 export type NoteKind = 'note' | 'highlight' | 'bookmark';
@@ -68,10 +85,16 @@ export interface ReaderState {
   lockTouch: boolean; // Prevent accidental zoom/pan/tap jumps
   lockOrientation: 'none' | 'portrait' | 'landscape';
   keepAwake: boolean;
+  htmlAllowJs: boolean; // Execute scripts & keep original HTML layout when enabled
+  epubLayout: 'paginated' | 'scrolled'; // EPUB reading mode
+  epubPublisherStyles: boolean; // Respect publisher CSS inside EPUBs
 }
 
 export interface AnchorMeta {
   page?: number;
+  chapterIndex?: number; // 0-based spine chapter index for EPUB
+  chapterTitle?: string;
+  chapterScrollPercent?: number;
   spreadSide?: 'left' | 'right';
   x?: number; // Normalized 0..1 relative to uncropped page (or split half when spreadSide is set)
   y?: number; // Normalized 0..1
@@ -133,6 +156,9 @@ export const DEFAULT_READER_STATE: Omit<ReaderState, 'itemId'> = {
   lockTouch: false,
   lockOrientation: 'none',
   keepAwake: false,
+  htmlAllowJs: true,
+  epubLayout: 'paginated',
+  epubPublisherStyles: false,
 };
 
 export class InklyDatabase extends Dexie {
@@ -142,6 +168,7 @@ export class InklyDatabase extends Dexie {
   notes!: Table<Note, string>;
   blobs!: Table<StoredBlob, string>;
   appSettings!: Table<AppSetting, string>;
+  wishlist!: Table<WishlistItem, string>;
 
   constructor() {
     super('inkly_db');
@@ -159,6 +186,15 @@ export class InklyDatabase extends Dexie {
       notes: 'id, itemId, [itemId+createdAt], anchorType, kind, createdAt',
       blobs: 'id, itemId, createdAt',
       appSettings: 'key',
+    });
+    this.version(3).stores({
+      items: 'id, type, *tags, lastOpenedAt, createdAt',
+      capturedPages: 'id, itemId, [itemId+orderIndex], createdAt',
+      readerStates: 'itemId',
+      notes: 'id, itemId, [itemId+createdAt], anchorType, kind, createdAt',
+      blobs: 'id, itemId, createdAt',
+      appSettings: 'key',
+      wishlist: 'id, priority, *tags, createdAt, updatedAt',
     });
   }
 }

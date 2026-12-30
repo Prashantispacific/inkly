@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Camera, Check, FileUp, X } from 'lucide-react';
 import { db, type LibraryItem } from '../../db/schema';
+import { useBackHandler } from '../../hooks/useBackHandler';
 
 interface ItemEditModalProps {
   item: LibraryItem | null;
@@ -21,6 +22,8 @@ export function ItemEditModal({
   const [author, setAuthor] = useState('');
   const [tagsInput, setTagsInput] = useState('');
   const [saving, setSaving] = useState(false);
+
+  useBackHandler(Boolean(item), onClose, 250);
 
   useEffect(() => {
     if (!item) return;

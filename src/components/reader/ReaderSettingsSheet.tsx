@@ -1,4 +1,17 @@
-import { Columns2, Crop, Eye, Lock, Maximize2, RotateCcw, Smartphone, Sun, Unlock, X } from 'lucide-react';
+import {
+  Code2,
+  Columns2,
+  Crop,
+  Eye,
+  Lock,
+  Maximize2,
+  RotateCcw,
+  ScrollText,
+  Smartphone,
+  Sun,
+  Unlock,
+  X,
+} from 'lucide-react';
 import {
   DEFAULT_READER_STATE,
   type EpaperColorMode,
@@ -7,6 +20,7 @@ import {
   type ReaderState,
   type ReaderTheme,
 } from '../../db/schema';
+import { useBackHandler } from '../../hooks/useBackHandler';
 
 interface ReaderSettingsSheetProps {
   isOpen: boolean;
@@ -25,30 +39,33 @@ export function ReaderSettingsSheet({
   onChange,
   onClose,
 }: ReaderSettingsSheetProps) {
+  useBackHandler(isOpen, onClose, 220);
+
   if (!isOpen) return null;
 
   const isPagedCanvas =
     itemType === 'book-capture' || (itemType === 'pdf' && state.epaperMode === 'canvas');
   const isReflow =
     itemType === 'md' ||
-    itemType === 'html' ||
+    itemType === 'epub' ||
+    (itemType === 'html' && !state.htmlAllowJs) ||
     (itemType === 'pdf' && state.epaperMode === 'reflow');
 
   const colorMode: EpaperColorMode = state.epaperColorMode || 'smart';
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[1px] p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-start sm:justify-end bg-black/10 sm:bg-transparent p-0 sm:pt-14 sm:pr-4"
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-md bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] border border-[var(--inkly-border)] rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[86vh] flex flex-col"
+        className="w-full sm:w-96 bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] border border-[var(--inkly-border)] rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[62dvh] sm:max-h-[calc(100dvh-5rem)] flex flex-col"
       >
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--inkly-border)]">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--inkly-border)] shrink-0">
           <div>
             <h2 className="font-serif text-base font-semibold">Reader Memory</h2>
-            <p className="text-[11px] text-[var(--inkly-muted)]">Saved automatically per book</p>
+            <p className="text-[11px] text-[var(--inkly-muted)]">Live preview · saved per book</p>
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -71,7 +88,7 @@ export function ReaderSettingsSheet({
           </div>
         </div>
 
-        <div className="p-5 space-y-5 overflow-y-auto text-xs">
+        <div className="p-4 space-y-4 overflow-y-auto text-xs">
           {/* Paper Theme */}
           <div className="space-y-2">
             <span className="font-mono uppercase tracking-wider text-[11px] text-[var(--inkly-muted)]">
@@ -90,7 +107,7 @@ export function ReaderSettingsSheet({
                   type="button"
                   onClick={() => onChange({ theme: val })}
                   style={{ backgroundColor: bg, color: fg }}
-                  className={`py-2.5 px-3 rounded-lg border text-center font-medium transition-all ${
+                  className={`py-2 px-2.5 rounded-lg border text-center font-medium transition-all ${
                     state.theme === val
                       ? 'ring-2 ring-[var(--inkly-accent)] border-[var(--inkly-accent)]'
                       : 'border-[var(--inkly-border)]'
@@ -102,9 +119,97 @@ export function ReaderSettingsSheet({
             </div>
           </div>
 
+          {/* HTML Interactive vs Clean Reader Toggle */}
+          {itemType === 'html' && (
+            <div className="space-y-2 pt-2 border-t border-[var(--inkly-border)]">
+              <span className="block font-mono uppercase tracking-wider text-[11px] text-[var(--inkly-muted)]">
+                HTML Execution Mode
+              </span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onChange({ htmlAllowJs: true })}
+                  className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border font-medium ${
+                    state.htmlAllowJs
+                      ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)] border-[var(--inkly-ink)]'
+                      : 'border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)]'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  JS On (As Made)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChange({ htmlAllowJs: false })}
+                  className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border font-medium ${
+                    !state.htmlAllowJs
+                      ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)] border-[var(--inkly-ink)]'
+                      : 'border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)]'
+                  }`}
+                >
+                  Clean Reader
+                </button>
+              </div>
+              <p className="text-[11px] text-[var(--inkly-muted)]">
+                {state.htmlAllowJs
+                  ? 'Scripts and original author styles run inside an isolated sandbox.'
+                  : 'Scripts stripped; formatted in Inkly e-paper typography with full highlights.'}
+              </p>
+            </div>
+          )}
+
+          {/* EPUB Layout & Style Controls */}
+          {itemType === 'epub' && (
+            <div className="space-y-2.5 pt-2 border-t border-[var(--inkly-border)]">
+              <span className="block font-mono uppercase tracking-wider text-[11px] text-[var(--inkly-muted)]">
+                EPUB Reading Flow
+              </span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onChange({ epubLayout: 'paginated' })}
+                  className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border font-medium ${
+                    state.epubLayout !== 'scrolled'
+                      ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)] border-[var(--inkly-ink)]'
+                      : 'border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)]'
+                  }`}
+                >
+                  <Columns2 className="w-3.5 h-3.5" />
+                  Paginated
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChange({ epubLayout: 'scrolled' })}
+                  className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border font-medium ${
+                    state.epubLayout === 'scrolled'
+                      ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)] border-[var(--inkly-ink)]'
+                      : 'border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)]'
+                  }`}
+                >
+                  <ScrollText className="w-3.5 h-3.5" />
+                  Continuous Scroll
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => onChange({ epubPublisherStyles: !state.epubPublisherStyles })}
+                className={`w-full py-2 px-3 rounded-lg border font-medium text-left flex items-center justify-between ${
+                  state.epubPublisherStyles
+                    ? 'bg-[var(--inkly-surface)] border-[var(--inkly-accent)]'
+                    : 'border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)]'
+                }`}
+              >
+                <span>Include Publisher CSS</span>
+                <span className="font-mono text-[11px]">
+                  {state.epubPublisherStyles ? 'On' : 'Off'}
+                </span>
+              </button>
+            </div>
+          )}
+
           {/* PDF Dual-Mode Switcher */}
           {itemType === 'pdf' && (
-            <div className="space-y-2">
+            <div className="space-y-2 pt-2 border-t border-[var(--inkly-border)]">
               <span className="font-mono uppercase tracking-wider text-[11px] text-[var(--inkly-muted)]">
                 PDF Engine Mode
               </span>
@@ -269,16 +374,16 @@ export function ReaderSettingsSheet({
               <div className="grid grid-cols-3 gap-2">
                 {(
                   [
-                    ['serif', 'Serif'],
-                    ['sans', 'Sans'],
-                    ['mono', 'Mono'],
-                  ] as [ReaderFont, string][]
-                ).map(([font, label]) => (
+                    ['serif', 'Serif', 'font-serif'],
+                    ['sans', 'Sans', 'font-sans'],
+                    ['mono', 'Mono', 'font-mono'],
+                  ] as [ReaderFont, string, string][]
+                ).map(([font, label, cls]) => (
                   <button
                     key={font}
                     type="button"
                     onClick={() => onChange({ fontFamily: font })}
-                    className={`py-2 rounded-lg border font-medium ${
+                    className={`py-2 rounded-lg border font-medium ${cls} ${
                       state.fontFamily === font
                         ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)] border-[var(--inkly-ink)]'
                         : 'border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)]'
@@ -397,7 +502,7 @@ export function ReaderSettingsSheet({
                 onChange={(e) =>
                   onChange({ lockOrientation: e.target.value as ReaderState['lockOrientation'] })
                 }
-                className="inkly-select pl-3 py-1.5"
+                className="inkly-select h-8 pl-3"
               >
                 <option value="none">Auto</option>
                 <option value="portrait">Portrait</option>

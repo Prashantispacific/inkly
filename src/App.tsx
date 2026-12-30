@@ -1,32 +1,53 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { HardDriveDownload, RotateCcw } from 'lucide-react';
+import {
+  BookmarkCheck,
+  BookOpen,
+  HardDriveDownload,
+  Headphones,
+  Layers,
+  MessageSquare,
+  RotateCcw,
+} from 'lucide-react';
 import {
   db,
+  DEFAULT_READER_STATE,
   getAppSetting,
   setAppSetting,
   syncAllReaderThemes,
+  type ItemType,
   type LibraryItem,
   type Note,
   type ReaderTheme,
+  type WishlistItem,
 } from './db/schema';
+import { parseEpubArchive } from './engines/epubEngine';
+import { detectPdfProfile, loadPdfDocument, renderPdfPageCanvas } from './engines/pdfEngine';
+import { BackHandlerProvider, useBackHandler } from './hooks/useBackHandler';
 import { useLiveQuery } from './hooks/useLiveQuery';
 import { ensureSeededLibrary } from './services/seedService';
-import { deleteItemCascade } from './services/storageService';
+import {
+  deleteItemCascade,
+  saveBinaryFile,
+  saveCanvasCoverThumbnail,
+  saveImageBlobCoverThumbnail,
+} from './services/storageService';
 import { relinkItemFile } from './services/backupService';
 import { AudioPlayerProvider, useAudioPlayer } from './hooks/useAudioPlayer';
 import { LibraryShelf, type SortMode, type ViewMode } from './components/library/LibraryShelf';
-import { AddModal } from './components/library/AddModal';
+import { AddModal, type AddPrefill } from './components/library/AddModal';
 import { CaptureModal } from './components/library/CaptureModal';
 import { ItemEditModal } from './components/library/ItemEditModal';
 import { BackupModal } from './components/library/BackupModal';
+import { WishlistView } from './components/library/WishlistView';
+import { WishlistModal } from './components/library/WishlistModal';
 import { GlobalNotebook } from './components/notes/GlobalNotebook';
 import { ReaderShell } from './components/reader/ReaderShell';
 import { MediaPlayerView } from './components/media/MediaPlayerView';
 import { AudioMiniPlayer } from './components/media/AudioMiniPlayer';
+import { createId } from './utils/formatters';
 
-type TopTab = 'all' | 'reading' | 'media' | 'notes';
+type TopTab = 'all' | 'reading' | 'media' | 'wishlist' | 'notes';
 
 interface ActiveRoute {
   itemId: string;
@@ -39,6 +60,7 @@ function parseHashRoute(): { tab: TopTab; route: ActiveRoute | null } {
   const hash = window.location.hash.replace(/^#/, '');
   if (!hash || hash === 'shelf') return { tab: 'all', route: null };
   if (hash === 'notes') return { tab: 'notes', route: null };
+  if (hash === 'wishlist') return { tab: 'wishlist', route: null };
   if (hash === 'reading') return { tab: 'reading', route: null };
   if (hash === 'media-tab') return { tab: 'media', route: null };
 
@@ -73,12 +95,33 @@ function buildHashUrl(tab: TopTab, route: ActiveRoute | null, itemType?: Library
     return `#${prefix}/${encodeURIComponent(route.itemId)}${qs ? `?${qs}` : ''}`;
   }
   if (tab === 'notes') return '#notes';
+  if (tab === 'wishlist') return '#wishlist';
   if (tab === 'reading') return '#reading';
   if (tab === 'media') return '#media-tab';
   return '#shelf';
 }
 
-function InklyShell() {
+function inferQuickFileType(file: File): ItemType | null {
+  const name = file.name.toLowerCase();
+  const mime = file.type.toLowerCase();
+  if (name.endsWith('.pdf') || mime === 'application/pdf') return 'pdf';
+  if (name.endsWith('.epub') || mime === 'application/epub+zip') return 'epub';
+  if (
+    name.endsWith('.md') ||
+    name.endsWith('.markdown') ||
+    name.endsWith('.txt') ||
+    mime === 'text/markdown' ||
+    mime === 'text/plain'
+  ) {
+    return 'md';
+  }
+  if (name.endsWith('.html') || name.endsWith('.htm') || mime === 'text/html') return 'html';
+  if (mime.startsWith('audio/') || /\.(mp3|wav|m4a|ogg|aac|flac)$/.test(name)) return 'audio';
+  if (mime.startsWith('video/') || /\.(mp4|webm|mov|mkv)$/.test(name)) return 'video';
+  return null;
+}
+
+function InklyShell({ exitToast }: { exitToast: boolean }) {
   const [ready, setReady] = useState(false);
   const [tab, setTab] = useState<TopTab>('all');
   const [route, setRoute] = useState<ActiveRoute | null>(null);
@@ -87,10 +130,13 @@ function InklyShell() {
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
 
   const [addOpen, setAddOpen] = useState(false);
+  const [addPrefill, setAddPrefill] = useState<AddPrefill | null>(null);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureEditItem, setCaptureEditItem] = useState<LibraryItem | null>(null);
   const [editItem, setEditItem] = useState<LibraryItem | null>(null);
   const [backupOpen, setBackupOpen] = useState(false);
+  const [wishlistModalOpen, setWishlistModalOpen] = useState(false);
+  const [editWishlistItem, setEditWishlistItem] = useState<WishlistItem | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<LibraryItem | null>(null);
   const [deletedNoteUndo, setDeletedNoteUndo] = useState<Note | null>(null);
   const [relinkTarget, setRelinkTarget] = useState<LibraryItem | null>(null);
@@ -128,52 +174,16 @@ function InklyShell() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Android Capacitor hardware back button support
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return;
-    let disposed = false;
-    let handle: { remove: () => Promise<void> } | null = null;
-
-    CapApp.addListener('backButton', () => {
-      if (addOpen || captureOpen || backupOpen || editItem || confirmDelete) {
-        setAddOpen(false);
-        setCaptureOpen(false);
-        setBackupOpen(false);
-        setEditItem(null);
-        setConfirmDelete(null);
-      } else if (route) {
-        window.location.hash = buildHashUrl(tab, null);
-        setRoute(null);
-      } else if (tab !== 'all') {
-        setTab('all');
-        window.location.hash = buildHashUrl('all', null);
-      } else {
-        CapApp.exitApp().catch(() => undefined);
-      }
-    })
-      .then((h) => {
-        if (disposed) {
-          h.remove().catch(() => undefined);
-        } else {
-          handle = h;
-        }
-      })
-      .catch(() => undefined);
-
-    return () => {
-      disposed = true;
-      handle?.remove().catch(() => undefined);
-    };
-  }, [addOpen, captureOpen, backupOpen, editItem, confirmDelete, route, tab]);
-
   const items = useLiveQuery(() => db.items.toArray(), [] as LibraryItem[]);
   const notes = useLiveQuery(() => db.notes.toArray(), [] as Note[]);
+  const wishlist = useLiveQuery(() => db.wishlist.toArray(), [] as WishlistItem[]);
 
   const allTags = useMemo(() => {
     const set = new Set<string>();
     for (const it of items) for (const t of it.tags) set.add(t);
+    for (const w of wishlist) for (const t of w.tags) set.add(t);
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [items]);
+  }, [items, wishlist]);
 
   const activeItem = route ? items.find((i) => i.id === route.itemId) ?? null : null;
   const activeItemNotes = activeItem
@@ -189,28 +199,115 @@ function InklyShell() {
     }
   }, [globalTheme, activeItem, isMediaView]);
 
-  const navigateTab = (nextTab: TopTab) => {
+  const navigateTab = useCallback((nextTab: TopTab) => {
     setTab(nextTab);
     setRoute(null);
     window.location.hash = buildHashUrl(nextTab, null);
-  };
+  }, []);
 
-  const openItem = (item: LibraryItem, extra?: Omit<ActiveRoute, 'itemId'>) => {
-    if (item.missingBinary) {
-      setRelinkTarget(item);
-      relinkInputRef.current?.click();
-      return;
-    }
-    db.items.update(item.id, { lastOpenedAt: Date.now() }).catch(() => undefined);
-    const nextRoute: ActiveRoute = { itemId: item.id, ...extra };
-    setRoute(nextRoute);
-    window.location.hash = buildHashUrl(tab, nextRoute, item.type);
-  };
+  const openItem = useCallback(
+    (item: LibraryItem, extra?: Omit<ActiveRoute, 'itemId'>) => {
+      if (item.missingBinary) {
+        setRelinkTarget(item);
+        relinkInputRef.current?.click();
+        return;
+      }
+      db.items.update(item.id, { lastOpenedAt: Date.now() }).catch(() => undefined);
+      const nextRoute: ActiveRoute = { itemId: item.id, ...extra };
+      setRoute(nextRoute);
+      window.location.hash = buildHashUrl(tab, nextRoute, item.type);
+    },
+    [tab]
+  );
 
-  const closeActiveItem = () => {
+  const closeActiveItem = useCallback(() => {
     setRoute(null);
     window.location.hash = buildHashUrl(tab, null);
-  };
+  }, [tab]);
+
+  // BackHandler stack registrations
+  useBackHandler(Boolean(confirmDelete), () => setConfirmDelete(null), 260);
+  useBackHandler(Boolean(route), closeActiveItem, 100);
+  useBackHandler(!route && tab !== 'all', () => navigateTab('all'), 50);
+
+  const handleDropFilesOnShelf = useCallback(
+    async (files: File[]) => {
+      const theme = await getAppSetting<ReaderTheme>('globalTheme', 'kindle');
+      let lastAdded: LibraryItem | null = null;
+      for (const file of files) {
+        const type = inferQuickFileType(file);
+        if (!type) continue;
+        const itemId = createId('item');
+        const fileId = createId('file');
+        const uri = await saveBinaryFile(itemId, fileId, file, file.type);
+        let title = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+        let author: string | undefined;
+        let totalUnits: number | undefined = type === 'md' || type === 'html' ? 1 : undefined;
+        let isScanned = false;
+        let preferCanvas = false;
+        let coverUri: string | undefined;
+
+        if (type === 'pdf') {
+          try {
+            const pdf = await loadPdfDocument(await file.arrayBuffer());
+            totalUnits = pdf.numPages;
+            const profile = await detectPdfProfile(pdf);
+            isScanned = profile.isScanned;
+            preferCanvas = profile.preferCanvas;
+            const p1 = await renderPdfPageCanvas(pdf, 1, 420).catch(() => null);
+            if (p1) coverUri = await saveCanvasCoverThumbnail(itemId, p1, 280);
+            pdf.destroy();
+          } catch {
+            // Non-fatal
+          }
+        } else if (type === 'epub') {
+          try {
+            const parsed = parseEpubArchive(await file.arrayBuffer());
+            if (parsed.title && parsed.title !== 'Untitled EPUB') title = parsed.title;
+            author = parsed.author;
+            totalUnits = parsed.spine.length;
+            if (parsed.coverBlob) {
+              coverUri = await saveImageBlobCoverThumbnail(itemId, parsed.coverBlob, 320);
+            }
+            parsed.dispose();
+          } catch {
+            continue;
+          }
+        }
+
+        const now = Date.now();
+        const item: LibraryItem = {
+          id: itemId,
+          title,
+          author,
+          type,
+          fileUriOrUrl: uri,
+          coverUri,
+          mimeType: file.type,
+          fileSize: file.size,
+          tags: [],
+          isScanned,
+          totalUnits,
+          progress: 0,
+          lastUnit: type === 'audio' || type === 'video' ? 0 : 1,
+          createdAt: now,
+          lastOpenedAt: now,
+        };
+        await db.items.put(item);
+        if (type === 'pdf' || type === 'epub' || type === 'md' || type === 'html') {
+          await db.readerStates.put({
+            ...DEFAULT_READER_STATE,
+            theme,
+            itemId,
+            epaperMode: type === 'pdf' && preferCanvas ? 'canvas' : 'reflow',
+          });
+        }
+        lastAdded = item;
+      }
+      if (lastAdded) openItem(lastAdded);
+    },
+    [openItem]
+  );
 
   const handleJumpFromNote = (item: LibraryItem, note: Note) => {
     if (item.type === 'audio' || item.type === 'video' || item.type === 'yt') {
@@ -218,8 +315,10 @@ function InklyShell() {
       openItem(item, { seekSec: sec, focusNoteId: note.id });
     } else {
       const page =
-        note.anchorMeta?.page ??
-        (note.anchorType === 'page' ? Number(note.anchorValue) : undefined);
+        item.type === 'epub'
+          ? (note.anchorMeta?.chapterIndex !== undefined ? note.anchorMeta.chapterIndex + 1 : undefined)
+          : note.anchorMeta?.page ??
+            (note.anchorType === 'page' ? Number(note.anchorValue) : undefined);
       openItem(item, {
         page: page && !Number.isNaN(page) ? page : undefined,
         focusNoteId: note.id,
@@ -249,7 +348,7 @@ function InklyShell() {
 
   if (!ready) {
     return (
-      <div className="min-h-screen bg-[var(--inkly-bg)] flex items-center justify-center text-sm font-mono text-[var(--inkly-muted)]">
+      <div className="min-h-[100dvh] bg-[var(--inkly-bg)] flex items-center justify-center text-sm font-mono text-[var(--inkly-muted)]">
         Opening Inkly...
       </div>
     );
@@ -259,8 +358,26 @@ function InklyShell() {
     Boolean(audioPlayer.activeItem) &&
     !(isMediaView && activeItem?.id === audioPlayer.activeItem?.id);
 
+  const navTabs: Array<{ id: TopTab; label: string; mobileLabel: string; Icon: typeof Layers }> = [
+    { id: 'all', label: 'All', mobileLabel: 'Library', Icon: Layers },
+    { id: 'reading', label: 'Reading', mobileLabel: 'Books', Icon: BookOpen },
+    { id: 'media', label: 'Media', mobileLabel: 'Media', Icon: Headphones },
+    {
+      id: 'wishlist',
+      label: wishlist.length > 0 ? `Wishlist (${wishlist.length})` : 'Wishlist',
+      mobileLabel: 'Wishlist',
+      Icon: BookmarkCheck,
+    },
+    {
+      id: 'notes',
+      label: `Notes (${notes.length})`,
+      mobileLabel: 'Notes',
+      Icon: MessageSquare,
+    },
+  ];
+
   return (
-    <div data-inkly-theme={globalTheme} className="min-h-screen bg-[var(--inkly-bg)] text-[var(--inkly-ink)]">
+    <div data-inkly-theme={globalTheme} className="min-h-[100dvh] bg-[var(--inkly-bg)] text-[var(--inkly-ink)]">
       {activeItem ? (
         isMediaView ? (
           <MediaPlayerView
@@ -284,12 +401,12 @@ function InklyShell() {
         )
       ) : (
         <div
-          className={`min-h-screen pb-24 ${globalTheme === 'kindle' ? 'epaper-grain' : ''}`}
+          className={`min-h-[100dvh] pb-20 md:pb-10 ${globalTheme === 'kindle' ? 'epaper-grain' : ''}`}
         >
-          {/* Minimalist Top Header */}
-          <header className="border-b border-[var(--inkly-border)] bg-[var(--inkly-bg)]/92 backdrop-blur sticky top-0 z-20">
-            <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3.5 sm:py-4 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
-              <div className="order-1 flex items-baseline gap-2.5">
+          {/* Clean Balanced Header (no backdrop-blur on header so mobile fixed bottom nav binds to viewport) */}
+          <header className="border-b border-[var(--inkly-border)] bg-[var(--inkly-bg)] sticky top-0 z-20">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-3">
+              <div className="flex items-baseline gap-2.5 shrink-0">
                 <h1 className="font-serif text-2xl font-semibold tracking-tight">
                   Inkly
                   <span
@@ -303,11 +420,38 @@ function InklyShell() {
                 </span>
               </div>
 
-              <div className="order-2 sm:order-3 flex items-center gap-1.5 sm:gap-2">
+              {/* Single Responsive Navigation Element: Center Top Pill on Desktop, Thumb Bottom Bar on Mobile */}
+              <nav
+                aria-label="Library sections"
+                className="fixed bottom-0 inset-x-0 z-30 border-t border-[var(--inkly-border)] bg-[var(--inkly-elevated)]/96 backdrop-blur px-1.5 py-1 pb-[calc(0.25rem+env(safe-area-inset-bottom))] grid grid-cols-5 gap-0.5 md:static md:border-0 md:bg-transparent md:backdrop-blur-none md:p-0 md:flex md:items-center md:gap-1 text-xs font-medium"
+              >
+                {navTabs.map(({ id, label, mobileLabel, Icon }) => {
+                  const active = tab === id;
+                  return (
+                    <button
+                      key={id}
+                      id={`nav-tab-${id}`}
+                      type="button"
+                      onClick={() => navigateTab(id)}
+                      className={`flex flex-col md:flex-row items-center justify-center gap-0.5 md:gap-1.5 py-1 md:py-0 md:h-8 md:px-3 rounded-lg transition-colors whitespace-nowrap ${
+                        active
+                          ? 'text-[var(--inkly-accent)] md:bg-[var(--inkly-ink)] md:text-[var(--inkly-bg)] font-semibold md:font-medium'
+                          : 'text-[var(--inkly-muted)] md:hover:bg-[var(--inkly-surface)] hover:text-[var(--inkly-ink)]'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 md:hidden" />
+                      <span className="text-[10px] md:hidden">{mobileLabel}</span>
+                      <span className="hidden md:inline">{label}</span>
+                    </button>
+                  );
+                })}
+              </nav>
+
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 <div
                   role="radiogroup"
                   aria-label="Library theme"
-                  className="inkly-pill-group inline-flex items-center p-0.5"
+                  className="inkly-pill-group h-8 inline-flex items-center p-0.5"
                 >
                   {(
                     [
@@ -329,7 +473,7 @@ function InklyShell() {
                           setAppSetting('globalTheme', val);
                           syncAllReaderThemes(val).catch(() => undefined);
                         }}
-                        className={`px-2 py-1 text-[11px] font-mono rounded-md transition-colors ${
+                        className={`h-full px-2 text-[11px] font-mono rounded-md transition-colors ${
                           active
                             ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)] font-medium'
                             : 'text-[var(--inkly-muted)] hover:text-[var(--inkly-ink)]'
@@ -345,52 +489,47 @@ function InklyShell() {
                   type="button"
                   id="open-backup-modal-btn"
                   onClick={() => setBackupOpen(true)}
-                  title="Backup & Restore"
+                  title="Storage & Backup"
                   aria-label="Backup and restore"
-                  className="inline-flex items-center gap-1.5 p-2 sm:px-2.5 sm:py-1.5 text-xs text-[var(--inkly-muted)] border border-[var(--inkly-border)] rounded-lg hover:bg-[var(--inkly-surface)] hover:text-[var(--inkly-ink)]"
+                  className="inline-flex items-center justify-center gap-1.5 h-8 w-8 sm:w-auto sm:px-2.5 text-xs text-[var(--inkly-muted)] border border-[var(--inkly-border)] rounded-lg hover:bg-[var(--inkly-surface)] hover:text-[var(--inkly-ink)]"
                 >
                   <HardDriveDownload className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Backup</span>
                 </button>
               </div>
-
-              <nav
-                aria-label="Library sections"
-                className="w-full sm:w-auto order-3 sm:order-2 sm:ml-auto flex items-center gap-1 text-xs font-medium overflow-x-auto"
-              >
-                {(
-                  [
-                    ['all', 'All'],
-                    ['reading', 'Reading'],
-                    ['media', 'Media'],
-                    ['notes', `Notes (${notes.length})`],
-                  ] as [TopTab, string][]
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    id={`nav-tab-${val}`}
-                    type="button"
-                    onClick={() => navigateTab(val)}
-                    className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                      tab === val
-                        ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)]'
-                        : 'text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)] hover:text-[var(--inkly-ink)]'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </nav>
             </div>
           </header>
 
-          <main className="max-w-5xl mx-auto px-4 sm:px-6 py-7">
+          <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6">
             {tab === 'notes' ? (
               <GlobalNotebook
                 items={items}
                 notes={notes}
                 onJumpToNote={handleJumpFromNote}
                 onDeleteNote={handleDeleteNoteWithUndo}
+              />
+            ) : tab === 'wishlist' ? (
+              <WishlistView
+                items={wishlist}
+                onOpenAddModal={() => {
+                  setEditWishlistItem(null);
+                  setWishlistModalOpen(true);
+                }}
+                onEditItem={(wItem) => {
+                  setEditWishlistItem(wItem);
+                  setWishlistModalOpen(true);
+                }}
+                onAcquireToLibrary={(wItem) => {
+                  setAddPrefill({
+                    title: wItem.title,
+                    author: wItem.author,
+                    tags: wItem.tags,
+                    sourceUrl: wItem.sourceUrl,
+                    format: wItem.format,
+                    wishlistId: wItem.id,
+                  });
+                  setAddOpen(true);
+                }}
               />
             ) : (
               <LibraryShelf
@@ -418,11 +557,15 @@ function InklyShell() {
                   relinkInputRef.current?.click();
                 }}
                 onDeleteItem={(item) => setConfirmDelete(item)}
-                onOpenAdd={() => setAddOpen(true)}
+                onOpenAdd={() => {
+                  setAddPrefill(null);
+                  setAddOpen(true);
+                }}
                 onOpenCapture={() => {
                   setCaptureEditItem(null);
                   setCaptureOpen(true);
                 }}
+                onDropFiles={handleDropFilesOnShelf}
               />
             )}
           </main>
@@ -433,6 +576,7 @@ function InklyShell() {
       {showMiniPlayer && (
         <AudioMiniPlayer
           offsetForReaderFooter={Boolean(activeItem && !isMediaView)}
+          offsetForMobileNav={!activeItem}
           onOpenFullAudio={(itemId) => {
             const target = items.find((i) => i.id === itemId);
             if (target) openItem(target);
@@ -440,11 +584,21 @@ function InklyShell() {
         />
       )}
 
+      {/* Double-back exit toast on Android root */}
+      {exitToast && (
+        <div
+          role="status"
+          className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 text-xs font-mono rounded-full bg-[var(--inkly-ink)] text-[var(--inkly-bg)] shadow-xl"
+        >
+          Press back again to exit
+        </div>
+      )}
+
       {/* Undo Note Delete Snackbar */}
       {deletedNoteUndo && (
         <div
           role="status"
-          className="fixed bottom-16 right-4 z-50 flex items-center gap-3 px-4 py-2.5 text-xs rounded-xl bg-[var(--inkly-ink)] text-[var(--inkly-bg)] shadow-xl"
+          className="fixed bottom-20 md:bottom-16 right-4 z-50 flex items-center gap-3 px-4 py-2.5 text-xs rounded-xl bg-[var(--inkly-ink)] text-[var(--inkly-bg)] shadow-xl"
         >
           <span>Note removed</span>
           <button
@@ -477,7 +631,11 @@ function InklyShell() {
       {/* Modals */}
       <AddModal
         isOpen={addOpen}
-        onClose={() => setAddOpen(false)}
+        prefill={addPrefill}
+        onClose={() => {
+          setAddOpen(false);
+          setAddPrefill(null);
+        }}
         onAdded={(item) => openItem(item)}
         onSwitchToCapture={() => {
           setCaptureEditItem(null);
@@ -509,10 +667,21 @@ function InklyShell() {
         }}
       />
 
+      <WishlistModal
+        isOpen={wishlistModalOpen}
+        existingItem={editWishlistItem}
+        existingTags={allTags}
+        onClose={() => {
+          setWishlistModalOpen(false);
+          setEditWishlistItem(null);
+        }}
+      />
+
       <BackupModal
         isOpen={backupOpen}
         itemCount={items.length}
         noteCount={notes.length}
+        wishlistCount={wishlist.length}
         onClose={() => setBackupOpen(false)}
       />
 
@@ -566,9 +735,32 @@ function InklyShell() {
 }
 
 export default function App() {
+  const [exitToast, setExitToast] = useState(false);
+  const lastBackAtRef = useRef(0);
+  const timerRef = useRef<number | null>(null);
+
+  const handleRootBack = useCallback(() => {
+    const now = Date.now();
+    if (now - lastBackAtRef.current < 1800) {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      setExitToast(false);
+      CapApp.exitApp().catch(() => undefined);
+    } else {
+      lastBackAtRef.current = now;
+      setExitToast(true);
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        setExitToast(false);
+        timerRef.current = null;
+      }, 1800);
+    }
+  }, []);
+
   return (
-    <AudioPlayerProvider>
-      <InklyShell />
-    </AudioPlayerProvider>
+    <BackHandlerProvider onRootBack={handleRootBack}>
+      <AudioPlayerProvider>
+        <InklyShell exitToast={exitToast} />
+      </AudioPlayerProvider>
+    </BackHandlerProvider>
   );
 }

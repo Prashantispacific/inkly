@@ -20,6 +20,7 @@ import {
   type NoteKind,
 } from '../../db/schema';
 import { HIGHLIGHT_COLORS, renderNoteMarkdown } from '../../engines/docEngine';
+import { useBackHandler } from '../../hooks/useBackHandler';
 import { exportItemNotesAsMarkdown } from '../../utils/exportNotes';
 import { createId, formatRelativeDate } from '../../utils/formatters';
 
@@ -36,6 +37,7 @@ interface NoteSheetProps {
   item: LibraryItem;
   notes: Note[];
   currentPage: number;
+  chapterTitle?: string;
   pendingAnchor: PendingNoteAnchor | null;
   focusedNoteId?: string | null;
   isCanvasMode: boolean;
@@ -51,6 +53,7 @@ export function NoteSheet({
   item,
   notes,
   currentPage,
+  chapterTitle,
   pendingAnchor,
   focusedNoteId,
   isCanvasMode,
@@ -66,6 +69,9 @@ export function NoteSheet({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
 
+  useBackHandler(isOpen, onClose, 220);
+  useBackHandler(Boolean(editingId), () => setEditingId(null), 300);
+
   useEffect(() => {
     if (pendingAnchor) {
       setContent('');
@@ -78,9 +84,16 @@ export function NoteSheet({
     kind: 'note',
     anchorType: 'page',
     anchorValue: currentPage,
-    anchorMeta: { page: currentPage },
+    anchorMeta:
+      item.type === 'epub'
+        ? { page: currentPage, chapterIndex: Math.max(0, currentPage - 1), chapterTitle }
+        : { page: currentPage },
     contextLabel:
-      item.type === 'md' || item.type === 'html' ? 'Document Note' : `p. ${currentPage}`,
+      item.type === 'md' || item.type === 'html'
+        ? 'Document Note'
+        : item.type === 'epub'
+        ? `Ch. ${currentPage}${chapterTitle ? ` · ${chapterTitle.slice(0, 20)}` : ''}`
+        : `p. ${currentPage}`,
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -136,13 +149,21 @@ export function NoteSheet({
     .filter((n) => {
       if (filterScope === 'all') return true;
       const notePage =
-        n.anchorMeta?.page ?? (n.anchorType === 'page' ? Number(n.anchorValue) : undefined);
+        n.anchorMeta?.chapterIndex !== undefined
+          ? n.anchorMeta.chapterIndex + 1
+          : n.anchorMeta?.page ?? (n.anchorType === 'page' ? Number(n.anchorValue) : undefined);
       return notePage === currentPage;
     })
     .sort((a, b) => {
       if (sortOrder === 'anchor') {
-        const pa = a.anchorMeta?.page ?? (a.anchorType === 'page' ? Number(a.anchorValue) : 0);
-        const pb = b.anchorMeta?.page ?? (b.anchorType === 'page' ? Number(b.anchorValue) : 0);
+        const pa =
+          a.anchorMeta?.chapterIndex !== undefined
+            ? a.anchorMeta.chapterIndex + 1
+            : a.anchorMeta?.page ?? (a.anchorType === 'page' ? Number(a.anchorValue) : 0);
+        const pb =
+          b.anchorMeta?.chapterIndex !== undefined
+            ? b.anchorMeta.chapterIndex + 1
+            : b.anchorMeta?.page ?? (b.anchorType === 'page' ? Number(b.anchorValue) : 0);
         if (pa !== pb) return pa - pb;
         const sa = a.anchorMeta?.scrollPercent ?? 0;
         const sb = b.anchorMeta?.scrollPercent ?? 0;
@@ -261,7 +282,7 @@ export function NoteSheet({
         {/* Scope & Sort Bar */}
         <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-[var(--inkly-border)] text-xs">
           <div className="flex items-center gap-1.5">
-            {(item.type === 'pdf' || item.type === 'book-capture') && (
+            {(item.type === 'pdf' || item.type === 'book-capture' || item.type === 'epub') && (
               <>
                 <button
                   type="button"
@@ -283,7 +304,7 @@ export function NoteSheet({
                       : 'text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]'
                   }`}
                 >
-                  p. {currentPage}
+                  {item.type === 'epub' ? `Ch. ${currentPage}` : `p. ${currentPage}`}
                 </button>
               </>
             )}

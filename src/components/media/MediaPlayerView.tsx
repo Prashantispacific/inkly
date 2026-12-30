@@ -28,6 +28,7 @@ import {
   sendYouTubeListeningHandshake,
 } from '../../engines/youtube';
 import { useAudioPlayer } from '../../hooks/useAudioPlayer';
+import { useBackHandler } from '../../hooks/useBackHandler';
 import { createObjectUrlForUri } from '../../services/storageService';
 import { exportItemNotesAsMarkdown } from '../../utils/exportNotes';
 import { createId, formatSeconds } from '../../utils/formatters';
@@ -61,6 +62,8 @@ export function MediaPlayerView({
   const [capturedSec, setCapturedSec] = useState<number | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+
+  useBackHandler(Boolean(editingId), () => setEditingId(null), 300);
   const [ytOffline, setYtOffline] = useState(
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );

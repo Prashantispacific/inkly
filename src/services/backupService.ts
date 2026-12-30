@@ -5,17 +5,19 @@ import {
   type LibraryItem,
   type Note,
   type ReaderState,
+  type WishlistItem,
 } from '../db/schema';
 import { createId } from '../utils/formatters';
 import { blobToArrayBuffer, readBinaryBlob, saveBinaryFile, triggerExportDownload } from './storageService';
 
 export interface InklyBackupManifest {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   exportedAt: number;
   items: LibraryItem[];
   notes: Note[];
   readerStates: ReaderState[];
   capturedPages: CapturedPage[];
+  wishlist?: WishlistItem[];
   assetMap?: Record<string, string>;
 }
 
@@ -23,23 +25,26 @@ export interface ImportBackupResult {
   itemsImported: number;
   notesImported: number;
   capturesImported: number;
+  wishlistImported: number;
   missingBinaryCount: number;
 }
 
 export async function buildMetadataBackupPayload(): Promise<InklyBackupManifest> {
-  const [items, notes, readerStates, capturedPages] = await Promise.all([
+  const [items, notes, readerStates, capturedPages, wishlist] = await Promise.all([
     db.items.toArray(),
     db.notes.toArray(),
     db.readerStates.toArray(),
     db.capturedPages.toArray(),
+    db.wishlist.toArray(),
   ]);
   return {
-    version: 2,
+    version: 3,
     exportedAt: Date.now(),
     items,
     notes,
     readerStates,
     capturedPages,
+    wishlist,
   };
 }
 
@@ -102,7 +107,11 @@ function validateManifest(raw: unknown): InklyBackupManifest {
     throw new Error('Invalid Inkly backup format.');
   }
   const obj = raw as Partial<InklyBackupManifest>;
-  if ((obj.version !== 1 && obj.version !== 2) || !Array.isArray(obj.items) || !Array.isArray(obj.notes)) {
+  if (
+    (obj.version !== 1 && obj.version !== 2 && obj.version !== 3) ||
+    !Array.isArray(obj.items) ||
+    !Array.isArray(obj.notes)
+  ) {
     throw new Error('Backup manifest is missing required Inkly fields.');
   }
   return {
@@ -112,6 +121,7 @@ function validateManifest(raw: unknown): InklyBackupManifest {
     notes: obj.notes,
     readerStates: Array.isArray(obj.readerStates) ? obj.readerStates : [],
     capturedPages: Array.isArray(obj.capturedPages) ? obj.capturedPages : [],
+    wishlist: Array.isArray(obj.wishlist) ? obj.wishlist : [],
     assetMap: obj.assetMap && typeof obj.assetMap === 'object' ? obj.assetMap : undefined,
   };
 }
@@ -199,14 +209,17 @@ export async function restoreFromManifest(
     }
   }
 
+  const wishlistItems = manifest.wishlist ?? [];
+
   await db.transaction(
     'rw',
-    [db.items, db.notes, db.readerStates, db.capturedPages],
+    [db.items, db.notes, db.readerStates, db.capturedPages, db.wishlist],
     async () => {
       if (restoredItems.length > 0) await db.items.bulkPut(restoredItems);
       if (manifest.notes.length > 0) await db.notes.bulkPut(manifest.notes);
       if (manifest.readerStates.length > 0) await db.readerStates.bulkPut(manifest.readerStates);
       if (restoredPages.length > 0) await db.capturedPages.bulkPut(restoredPages);
+      if (wishlistItems.length > 0) await db.wishlist.bulkPut(wishlistItems);
     }
   );
 
@@ -214,6 +227,7 @@ export async function restoreFromManifest(
     itemsImported: restoredItems.length,
     notesImported: manifest.notes.length,
     capturesImported: restoredPages.length,
+    wishlistImported: wishlistItems.length,
     missingBinaryCount,
   };
 }

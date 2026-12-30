@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { strToU8, zipSync } from 'fflate';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -583,6 +584,232 @@ test.describe('Inkly End-to-End Verification', () => {
 
     await page.getByText('portable essay').first().click();
     await expect(page.getByText('Local-first ink endures.')).toBeVisible();
+
+    await assertNoHorizontalOverflow(page);
+    expect(errors).toEqual([]);
+  });
+
+  test('7. EPUB Reader: import .epub with cover, paginated/scroll toggle, TOC/search, highlights & zero overflow', async ({
+    page,
+  }, testInfo) => {
+    const errors = attachErrorGuards(page);
+    const epubPath = path.join(testInfo.outputDir, 'synthetic-book.epub');
+    fs.mkdirSync(testInfo.outputDir, { recursive: true });
+
+    const coverPng = buildTestPngBuffer(240, 340, [242, 236, 224], [158, 71, 42]);
+    const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`;
+    const contentOpf = `<?xml version="1.0" encoding="utf-8"?>
+<package version="3.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>E2E EPUB Monograph</dc:title>
+    <dc:creator>Test Essayist</dc:creator>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>`;
+    const navXhtml = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol>
+  <li><a href="ch1.xhtml">I. Paper &amp; Ink</a></li>
+  <li><a href="ch2.xhtml">II. Horizon Notes</a></li>
+</ol></nav></body></html>`;
+    const ch1 = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body>
+  <h1>I. Paper &amp; Ink</h1>
+  <img src="images/cover.png" alt="Cover figure" />
+  <p>Calm typography sustains long-form reading across chapters.</p>
+</body></html>`;
+    const ch2 = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body>
+  <h1>II. Horizon Notes</h1>
+  <p>Distant light reveals subtle constellations in deep stillness.</p>
+</body></html>`;
+
+    const epubBytes = zipSync({
+      mimetype: strToU8('application/epub+zip'),
+      'META-INF/container.xml': strToU8(containerXml),
+      'OEBPS/content.opf': strToU8(contentOpf),
+      'OEBPS/nav.xhtml': strToU8(navXhtml),
+      'OEBPS/images/cover.png': new Uint8Array(coverPng),
+      'OEBPS/ch1.xhtml': strToU8(ch1),
+      'OEBPS/ch2.xhtml': strToU8(ch2),
+    });
+    fs.writeFileSync(epubPath, epubBytes);
+
+    await page.goto('/');
+    await expect(page.getByText('6 items')).toBeVisible({ timeout: 20_000 });
+
+    await page.locator('#open-add-modal-btn').click();
+    await page.getByTestId('add-file-input').setInputFiles(epubPath);
+
+    await expect(page.locator('#reader-page-indicator')).toContainText('Ch. 1 / 2', {
+      timeout: 15_000,
+    });
+    await expect(page.getByText('Calm typography sustains long-form reading')).toBeVisible();
+    await expect(page.locator('.inkly-epub-prose img').first()).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    // Search across chapters & jump to Chapter 2
+    await page.locator('#reader-search-btn').click();
+    await page.getByPlaceholder('Search words in this book...').fill('constellations');
+    await expect(page.getByText(/Horizon Notes/i).first()).toBeVisible();
+    await page.getByText(/Distant light reveals/i).first().click();
+    await expect(page.locator('#reader-page-indicator')).toContainText('Ch. 2 / 2');
+
+    // Switch EPUB layout between Paginated and Continuous Scroll via Settings
+    await page.locator('#reader-settings-btn').click();
+    await page.getByRole('button', { name: 'Continuous Scroll' }).click();
+    await page.getByLabel('Close settings').click();
+    await expect(page.getByRole('button', { name: 'Previous Chapter' })).toBeVisible();
+
+    // Highlight text in EPUB Chapter 2
+    await page.evaluate(() => {
+      const p = document.querySelector('.inkly-epub-prose p');
+      if (!p || !p.firstChild) return;
+      const range = document.createRange();
+      range.setStart(p.firstChild, 0);
+      range.setEnd(p.firstChild, 13);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    await expect(page.getByRole('button', { name: 'Highlight Amber' })).toBeVisible();
+    await page.getByRole('button', { name: 'Highlight Amber' }).click();
+    await expect(page.locator('.inkly-epub-prose mark.inkly-highlight').first()).toBeVisible();
+
+    // Verify extracted cover renders on Shelf
+    await page.getByLabel('Back to library').click();
+    await expect(page.getByText('E2E EPUB Monograph').first()).toBeVisible();
+    await expect(page.getByText('7 items')).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+    expect(errors).toEqual([]);
+  });
+
+  test('8. Interactive HTML (JS On) + Toggle to Clean Reader (JS Off) & Escape BackHandler', async ({
+    page,
+  }, testInfo) => {
+    const errors = attachErrorGuards(page);
+    const htmlPath = path.join(testInfo.outputDir, 'interactive-studio.html');
+    fs.mkdirSync(testInfo.outputDir, { recursive: true });
+    fs.writeFileSync(
+      htmlPath,
+      `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Interactive Study App</title>
+  <style>
+    body { background: rgb(15, 23, 42); color: #f8fafc; font-family: sans-serif; padding: 24px; }
+    button { background: #38bdf8; color: #0f172a; padding: 8px 14px; border: 0; border-radius: 8px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>Interactive Counter</h1>
+  <p id="status">Count: <span id="val">0</span></p>
+  <button id="inc-btn" type="button">Increment Counter</button>
+  <script>
+    const stored = Number(localStorage.getItem('cnt') || '0');
+    const span = document.getElementById('val');
+    span.textContent = String(stored);
+    document.getElementById('inc-btn').addEventListener('click', () => {
+      const next = Number(span.textContent) + 1;
+      span.textContent = String(next);
+      localStorage.setItem('cnt', String(next));
+    });
+  </script>
+</body>
+</html>`
+    );
+
+    await page.goto('/');
+    await expect(page.getByText('6 items')).toBeVisible({ timeout: 20_000 });
+
+    await page.locator('#open-add-modal-btn').click();
+    // Verify Escape closes AddModal via BackHandler
+    await page.keyboard.press('Escape');
+    await expect(page.getByText('Add to Inkly')).not.toBeVisible();
+
+    await page.locator('#open-add-modal-btn').click();
+    await page.getByTestId('add-file-input').setInputFiles(htmlPath);
+
+    await expect(page.locator('#reader-html-js-btn')).toContainText('JS On', { timeout: 15_000 });
+    const frame = page.frameLocator('iframe[title="interactive studio"]');
+    await expect(frame.locator('#inc-btn')).toBeVisible();
+    const bg = await frame.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(bg).toBe('rgb(15, 23, 42)');
+
+    // Click interactive JS button inside sandbox -> counter updates cleanly (localStorage works without SecurityError!)
+    await frame.locator('#inc-btn').click();
+    await expect(frame.locator('#val')).toHaveText('1');
+
+    // Toggle JS Off -> Clean Reader mode applies Inkly typography & strips script/custom dark bg
+    await page.locator('#reader-html-js-btn').click();
+    await expect(page.locator('#reader-html-js-btn')).toContainText('JS Off');
+    const cleanBg = await frame.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(cleanBg).toBe('rgb(244, 241, 234)');
+
+    // Toggle JS On -> Interactive mode resumes cleanly
+    await page.locator('#reader-html-js-btn').click();
+    await expect(page.locator('#reader-html-js-btn')).toContainText('JS On');
+    await frame.locator('#inc-btn').click();
+    await expect(frame.locator('#val')).toHaveText('1');
+
+    await assertNoHorizontalOverflow(page);
+    expect(errors).toEqual([]);
+  });
+
+  test('9. Wishlist shelves, priority filter, Acquire to Library & Storage overview', async ({
+    page,
+  }, testInfo) => {
+    const errors = attachErrorGuards(page);
+    const mdPath = path.join(testInfo.outputDir, 'acquired-book.md');
+    fs.mkdirSync(testInfo.outputDir, { recursive: true });
+    fs.writeFileSync(mdPath, '# Acquired Treatise\n\nMoved seamlessly from wishlist.');
+
+    await page.goto('/');
+    await expect(page.getByText('6 items')).toBeVisible({ timeout: 20_000 });
+
+    await page.locator('#nav-tab-wishlist').click();
+    await expect(page.getByText(/Your reading wishlist is empty/i)).toBeVisible();
+
+    await page.locator('#open-wishlist-add-btn').click();
+    await page.getByPlaceholder(/Gödel, Escher, Bach/i).fill('Acquired Treatise');
+    await page.getByRole('button', { name: 'Up Next' }).click();
+    await page.getByPlaceholder(/Philosophy, Hindi Lit/i).fill('Epistemology');
+    await page.getByRole('button', { name: 'Save to Wishlist' }).click();
+
+    await expect(page.getByText('Acquired Treatise')).toBeVisible();
+    await expect(page.getByRole('button', { name: /Epistemology/i })).toBeVisible();
+
+    // Acquire to Library -> removes from wishlist upon import
+    await page.getByRole('button', { name: 'Add to Library' }).click();
+    await page.getByTestId('add-file-input').setInputFiles(mdPath);
+    await expect(page.getByText('Moved seamlessly from wishlist.')).toBeVisible({ timeout: 15_000 });
+
+    await page.getByLabel('Back to library').click();
+    await page.locator('#nav-tab-wishlist').click();
+    await expect(page.getByText(/Your reading wishlist is empty/i)).toBeVisible();
+
+    // Verify Storage & Index overview inside BackupModal
+    await page.locator('#nav-tab-all').click();
+    await page.locator('#open-backup-modal-btn').click();
+    await expect(page.getByText(/Local Space/i)).toBeVisible();
+    await page.getByRole('button', { name: 'Close backup dialog' }).click();
 
     await assertNoHorizontalOverflow(page);
     expect(errors).toEqual([]);

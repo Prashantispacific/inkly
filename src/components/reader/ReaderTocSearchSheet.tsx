@@ -4,7 +4,14 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { ItemType } from '../../db/schema';
 import type { DocSearchMatch, DocTocEntry } from '../../engines/docEngine';
 import { searchTextContent } from '../../engines/docEngine';
+import {
+  searchEpubBook,
+  type EpubSearchMatch,
+  type EpubTocEntry,
+  type ParsedEpubBook,
+} from '../../engines/epubEngine';
 import { searchPdfDocument, type PdfSearchMatch, type PdfTocEntry } from '../../engines/pdfEngine';
+import { useBackHandler } from '../../hooks/useBackHandler';
 
 interface ReaderTocSearchSheetProps {
   isOpen: boolean;
@@ -12,10 +19,15 @@ interface ReaderTocSearchSheetProps {
   itemType: ItemType;
   pdfDoc: PDFDocumentProxy | null;
   pdfToc: PdfTocEntry[];
+  epubBook?: ParsedEpubBook | null;
+  epubToc?: EpubTocEntry[];
   docToc: DocTocEntry[];
   plainSearchText: string;
   onJumpToPage: (page: number) => void;
+  onJumpToEpubTarget?: (chapterIndex: number, fragmentId?: string) => void;
+  onJumpToEpubSearch?: (chapterIndex: number, query: string, matchInChapter: number) => void;
   onJumpToElementId: (id: string) => void;
+  onJumpToDocSearch?: (query: string, occurrence: number) => void;
   onClose: () => void;
 }
 
@@ -25,17 +37,25 @@ export function ReaderTocSearchSheet({
   itemType,
   pdfDoc,
   pdfToc,
+  epubBook,
+  epubToc = [],
   docToc,
   plainSearchText,
   onJumpToPage,
+  onJumpToEpubTarget,
+  onJumpToEpubSearch,
   onJumpToElementId,
+  onJumpToDocSearch,
   onClose,
 }: ReaderTocSearchSheetProps) {
   const [tab, setTab] = useState<'toc' | 'search'>(initialTab);
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [pdfMatches, setPdfMatches] = useState<PdfSearchMatch[]>([]);
+  const [epubMatches, setEpubMatches] = useState<EpubSearchMatch[]>([]);
   const [docMatches, setDocMatches] = useState<DocSearchMatch[]>([]);
+
+  useBackHandler(isOpen, onClose, 220);
 
   useEffect(() => {
     setTab(initialTab);
@@ -46,6 +66,7 @@ export function ReaderTocSearchSheet({
     const trimmed = query.trim();
     if (trimmed.length < 2) {
       setPdfMatches([]);
+      setEpubMatches([]);
       setDocMatches([]);
       setSearching(false);
       return;
@@ -58,6 +79,9 @@ export function ReaderTocSearchSheet({
         if (itemType === 'pdf' && pdfDoc) {
           const hits = await searchPdfDocument(pdfDoc, trimmed, ac.signal);
           if (!ac.signal.aborted) setPdfMatches(hits);
+        } else if (itemType === 'epub' && epubBook) {
+          const hits = await searchEpubBook(epubBook, trimmed, ac.signal);
+          if (!ac.signal.aborted) setEpubMatches(hits);
         } else if (itemType === 'md' || itemType === 'html') {
           const hits = searchTextContent(plainSearchText, trimmed);
           if (!ac.signal.aborted) setDocMatches(hits);
@@ -71,12 +95,13 @@ export function ReaderTocSearchSheet({
       clearTimeout(timer);
       ac.abort();
     };
-  }, [isOpen, tab, query, itemType, pdfDoc, plainSearchText]);
+  }, [isOpen, tab, query, itemType, pdfDoc, epubBook, plainSearchText]);
 
   if (!isOpen) return null;
 
   const isPdf = itemType === 'pdf';
-  const tocList = isPdf ? pdfToc : docToc;
+  const isEpub = itemType === 'epub';
+  const tocList = isPdf ? pdfToc : isEpub ? epubToc : docToc;
 
   return (
     <div
@@ -93,7 +118,7 @@ export function ReaderTocSearchSheet({
             <button
               type="button"
               onClick={() => setTab('toc')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors ${
+              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg transition-colors ${
                 tab === 'toc'
                   ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)]'
                   : 'text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]'
@@ -105,7 +130,7 @@ export function ReaderTocSearchSheet({
             <button
               type="button"
               onClick={() => setTab('search')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors ${
+              className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg transition-colors ${
                 tab === 'search'
                   ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)]'
                   : 'text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]'
@@ -119,7 +144,7 @@ export function ReaderTocSearchSheet({
             type="button"
             onClick={onClose}
             aria-label="Close contents"
-            className="p-1.5 rounded-lg text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]"
+            className="w-8 h-8 flex items-center justify-center rounded-lg text-[var(--inkly-muted)] hover:bg-[var(--inkly-surface)]"
           >
             <X className="w-4 h-4" />
           </button>
@@ -146,6 +171,24 @@ export function ReaderTocSearchSheet({
                   <span className="truncate">{entry.title}</span>
                   <span className="font-mono text-[11px] text-[var(--inkly-muted)] shrink-0">
                     p. {entry.page}
+                  </span>
+                </button>
+              ))
+            ) : isEpub ? (
+              (tocList as EpubTocEntry[]).map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  onClick={() => {
+                    onJumpToEpubTarget?.(entry.chapterIndex, entry.fragmentId);
+                    onClose();
+                  }}
+                  style={{ paddingLeft: `${0.75 + (entry.level - 1) * 0.9}rem` }}
+                  className="w-full flex items-center justify-between gap-2 py-2 pr-3 rounded-lg text-left text-xs hover:bg-[var(--inkly-surface)] transition-colors"
+                >
+                  <span className="truncate">{entry.title}</span>
+                  <span className="font-mono text-[10px] text-[var(--inkly-muted)] shrink-0">
+                    Ch. {entry.chapterIndex + 1}
                   </span>
                 </button>
               ))
@@ -177,7 +220,7 @@ export function ReaderTocSearchSheet({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Search words in this book..."
-                  className="w-full pl-8 pr-3 py-2 text-xs bg-[var(--inkly-surface)] border border-[var(--inkly-border)] rounded-lg focus:outline-none focus:border-[var(--inkly-ink)]"
+                  className="w-full h-9 pl-8 pr-3 text-xs bg-[var(--inkly-surface)] border border-[var(--inkly-border)] rounded-lg focus:outline-none focus:border-[var(--inkly-ink)]"
                 />
               </div>
             </div>
@@ -194,7 +237,7 @@ export function ReaderTocSearchSheet({
               ) : searching ? (
                 <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--inkly-muted)]">
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Searching pages...
+                  Searching book...
                 </div>
               ) : isPdf ? (
                 pdfMatches.length === 0 ? (
@@ -219,18 +262,51 @@ export function ReaderTocSearchSheet({
                     </button>
                   ))
                 )
+              ) : isEpub ? (
+                epubMatches.length === 0 ? (
+                  <p className="text-xs text-[var(--inkly-muted)] text-center py-8">
+                    No matching text found.
+                  </p>
+                ) : (
+                  epubMatches.map((m, idx) => {
+                    const sameChEarlier = epubMatches
+                      .slice(0, idx)
+                      .filter((prev) => prev.chapterIndex === m.chapterIndex).length;
+                    return (
+                      <button
+                        key={`${m.chapterIndex}-${m.matchIndex}`}
+                        type="button"
+                        onClick={() => {
+                          onJumpToEpubSearch?.(m.chapterIndex, query.trim(), sameChEarlier);
+                          onClose();
+                        }}
+                        className="w-full text-left p-2.5 rounded-lg border border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)] space-y-1"
+                      >
+                        <span className="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--inkly-surface)] border border-[var(--inkly-border)] truncate max-w-full">
+                          Ch. {m.chapterIndex + 1} · {m.chapterTitle}
+                        </span>
+                        <p className="text-xs leading-relaxed text-[var(--inkly-ink)]">{m.snippet}</p>
+                      </button>
+                    );
+                  })
+                )
               ) : docMatches.length === 0 ? (
                 <p className="text-xs text-[var(--inkly-muted)] text-center py-8">
                   No matching text found.
                 </p>
               ) : (
                 docMatches.map((m) => (
-                  <div
+                  <button
                     key={m.index}
-                    className="p-2.5 rounded-lg border border-[var(--inkly-border)] bg-[var(--inkly-surface)]/50 text-xs leading-relaxed"
+                    type="button"
+                    onClick={() => {
+                      onJumpToDocSearch?.(query.trim(), m.index);
+                      onClose();
+                    }}
+                    className="w-full text-left p-2.5 rounded-lg border border-[var(--inkly-border)] bg-[var(--inkly-surface)]/50 hover:bg-[var(--inkly-surface)] text-xs leading-relaxed"
                   >
                     {m.snippet}
-                  </div>
+                  </button>
                 ))
               )}
             </div>

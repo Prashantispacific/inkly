@@ -19,6 +19,7 @@ import {
   renderSafeMarkdown,
   type DocTocEntry,
 } from '../../engines/docEngine';
+import { parseEpubArchive, type ParsedEpubBook } from '../../engines/epubEngine';
 import { PdfPageCache } from '../../engines/pdfCache';
 import {
   detectPdfProfile,
@@ -29,14 +30,17 @@ import {
   type PdfTocEntry,
   type ReflowBlock,
 } from '../../engines/pdfEngine';
+import { useBackHandler } from '../../hooks/useBackHandler';
 import { useReaderLocks } from '../../hooks/useReaderLocks';
 import {
   readBinaryArrayBuffer,
   readBinaryText,
   saveCanvasCoverThumbnail,
+  saveImageBlobCoverThumbnail,
 } from '../../services/storageService';
 import { clamp, createId } from '../../utils/formatters';
 import { NoteSheet, type PendingNoteAnchor } from '../notes/NoteSheet';
+import { EpubViewport } from './EpubViewport';
 import { HtmlSandboxViewport } from './HtmlSandboxViewport';
 import { PdfCanvasViewport } from './PdfCanvasViewport';
 import { ReaderFooter } from './ReaderFooter';
@@ -87,6 +91,11 @@ export function ReaderShell({
   const [pendingAnchor, setPendingAnchor] = useState<PendingNoteAnchor | null>(null);
   const [focusedNoteId, setFocusedNoteId] = useState<string | null>(initialFocusNoteId ?? null);
   const [scrollToElementId, setScrollToElementId] = useState<string | null>(null);
+  const [docSearchJump, setDocSearchJump] = useState<{
+    query: string;
+    occurrence: number;
+    nonce: number;
+  } | null>(null);
   const [pinDropMode, setPinDropMode] = useState(false);
   const [highlightPenMode, setHighlightPenMode] = useState(false);
   const [activeHighlightColor, setActiveHighlightColor] = useState<HighlightColor>('amber');
@@ -114,6 +123,22 @@ export function ReaderShell({
   const [reflowBlocks, setReflowBlocks] = useState<ReflowBlock[]>([]);
   const [reflowBrokenUnicode, setReflowBrokenUnicode] = useState(false);
 
+  // EPUB state
+  const [epubBook, setEpubBook] = useState<ParsedEpubBook | null>(null);
+  const [epubStartRatio, setEpubStartRatio] = useState(0);
+  const [epubSubProgress, setEpubSubProgress] = useState<{ sub: number; total: number }>({
+    sub: 1,
+    total: 1,
+  });
+  const [epubJumpFragment, setEpubJumpFragment] = useState<{ id: string; nonce: number } | null>(
+    null
+  );
+  const [epubJumpSearch, setEpubJumpSearch] = useState<{
+    query: string;
+    occurrence: number;
+    nonce: number;
+  } | null>(null);
+
   // Book capture state
   const [capturedPages, setCapturedPages] = useState<CapturedPage[]>([]);
 
@@ -127,6 +152,19 @@ export function ReaderShell({
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const multiTouchSuppressUntilRef = useRef<number>(0);
   const centerTapTimerRef = useRef<number | null>(null);
+
+  // Transient modes register on BackHandler stack with highest priority
+  useBackHandler(pinDropMode, () => setPinDropMode(false), 300);
+  useBackHandler(highlightPenMode, () => setHighlightPenMode(false), 300);
+  useBackHandler(scrubberOpen, () => setScrubberOpen(false), 300);
+  useBackHandler(
+    Boolean(selectedDraft),
+    () => {
+      setSelectedDraft(null);
+      window.getSelection()?.removeAllRanges();
+    },
+    300
+  );
 
   const { wakeActive } = useReaderLocks({
     keepAwake: readerState.keepAwake,
@@ -189,6 +227,11 @@ export function ReaderShell({
     }
   }, [initialFocusNoteId]);
 
+  // Clear lingering text selection when switching page/chapter/book
+  useEffect(() => {
+    setSelectedDraft(null);
+  }, [item.id, currentPage]);
+
   const patchState = useCallback(
     async (patch: Partial<ReaderState>) => {
       for (const k of Object.keys(patch) as Array<keyof ReaderState>) {
@@ -214,8 +257,10 @@ export function ReaderShell({
   // Load primary document source
   useEffect(() => {
     let cancelled = false;
+    let mountedEpub: ParsedEpubBook | null = null;
     setLoadingDoc(true);
     setDocError(null);
+    setEpubBook(null);
     docReadyForProgressRef.current = false;
     coverSavedRef.current = Boolean(item.coverUri);
     pageCacheRef.current.clear();
@@ -230,6 +275,35 @@ export function ReaderShell({
           }
           setDocText(text);
           setTotalPages(1);
+          setLoadingDoc(false);
+          return;
+        }
+
+        if (item.type === 'epub') {
+          const buffer = await readBinaryArrayBuffer(item.fileUriOrUrl);
+          if (!buffer) {
+            throw new Error('EPUB binary not found in local storage. Relink the file from the Shelf.');
+          }
+          const parsed = parseEpubArchive(buffer);
+          if (cancelled) {
+            parsed.dispose();
+            return;
+          }
+          mountedEpub = parsed;
+          setEpubBook(parsed);
+          setTotalPages(parsed.spine.length);
+          setCurrentPage((p) => clamp(p, 1, parsed.spine.length));
+          setEpubStartRatio(0);
+
+          if (parsed.coverBlob && !item.coverUri) {
+            saveImageBlobCoverThumbnail(item.id, parsed.coverBlob, 320).then((coverUri) => {
+              if (coverUri) db.items.update(item.id, { coverUri }).catch(() => undefined);
+            });
+          }
+          if (item.totalUnits !== parsed.spine.length) {
+            await db.items.update(item.id, { totalUnits: parsed.spine.length });
+          }
+          docReadyForProgressRef.current = true;
           setLoadingDoc(false);
           return;
         }
@@ -303,6 +377,9 @@ export function ReaderShell({
     return () => {
       cancelled = true;
       pageCacheRef.current.clear();
+      if (mountedEpub) {
+        mountedEpub.dispose();
+      }
       if (pdfDocRef.current) {
         pdfDocRef.current.destroy();
         pdfDocRef.current = null;
@@ -336,11 +413,28 @@ export function ReaderShell({
     };
   }, [loadingDoc, item.id, item.type, readerState.epaperMode, currentPage, repeatingHeaders, pdfVersion]);
 
-  // Save reading progress once document is loaded and initial scroll restoration has settled
+  // Save reading progress once document is loaded
   useEffect(() => {
     if (loadingDoc || !docReadyForProgressRef.current) return;
     if (item.type === 'pdf' || item.type === 'book-capture') {
       const pct = totalPages > 0 ? clamp(currentPage / totalPages, 0, 1) : 0;
+      db.items
+        .update(item.id, {
+          lastUnit: currentPage,
+          totalUnits: totalPages,
+          progress: pct,
+          lastOpenedAt: Date.now(),
+        })
+        .catch(() => undefined);
+    } else if (item.type === 'epub') {
+      const chapterFrac =
+        epubSubProgress.total > 1
+          ? (epubSubProgress.sub - 1) / epubSubProgress.total
+          : 0;
+      const pct =
+        totalPages > 0
+          ? clamp((currentPage - 1 + Math.max(0.05, chapterFrac)) / totalPages, 0, 1)
+          : 0;
       db.items
         .update(item.id, {
           lastUnit: currentPage,
@@ -357,12 +451,18 @@ export function ReaderShell({
         })
         .catch(() => undefined);
     }
-  }, [loadingDoc, item.id, item.type, currentPage, totalPages, scrollProgress]);
+  }, [loadingDoc, item.id, item.type, currentPage, totalPages, scrollProgress, epubSubProgress]);
 
   const turnPage = useCallback(
     (delta: number) => {
       if (item.type === 'md' || item.type === 'html') {
         window.scrollBy({ top: delta * window.innerHeight * 0.78, behavior: 'smooth' });
+        return;
+      }
+
+      if (item.type === 'epub') {
+        setEpubStartRatio(0);
+        setCurrentPage((p) => clamp(p + delta, 1, totalPages));
         return;
       }
 
@@ -410,16 +510,16 @@ export function ReaderShell({
         setHighlightPenMode(false);
         setScrubberOpen(false);
         setSelectedDraft(null);
-      } else if (!readerState.lockTouch && (key === 'ArrowRight' || key === 'j')) {
+      } else if (!readerState.lockTouch && item.type !== 'epub' && (key === 'ArrowRight' || key === 'j')) {
         turnPage(1);
-      } else if (!readerState.lockTouch && (key === 'ArrowLeft' || key === 'k')) {
+      } else if (!readerState.lockTouch && item.type !== 'epub' && (key === 'ArrowLeft' || key === 'k')) {
         turnPage(-1);
       } else if (key === 'n') {
         setPendingAnchor(null);
         setNoteSheetOpen(true);
       }
     },
-    [readerState.lockTouch, turnPage]
+    [readerState.lockTouch, item.type, turnPage]
   );
 
   useEffect(() => {
@@ -434,6 +534,7 @@ export function ReaderShell({
 
   // Live selection detection for Markdown, PDF Smart Reflow, and PDF TextLayer
   useEffect(() => {
+    if (item.type === 'epub' || item.type === 'html') return;
     const checkSelection = () => {
       const selObj = window.getSelection();
       const sel = selObj?.toString().trim() || '';
@@ -471,7 +572,7 @@ export function ReaderShell({
       document.removeEventListener('mouseup', onMouseUp);
       document.removeEventListener('touchend', onTouchEnd);
     };
-  }, []);
+  }, [item.type]);
 
   // Track window scroll for Markdown progress
   useEffect(() => {
@@ -487,18 +588,29 @@ export function ReaderShell({
     return () => window.removeEventListener('scroll', onScroll);
   }, [item.type]);
 
+  const currentChapterTitle =
+    item.type === 'epub' && epubBook
+      ? epubBook.spine[clamp(currentPage - 1, 0, epubBook.spine.length - 1)]?.title
+      : undefined;
+
   const existingPageBookmark = useMemo(() => {
     return notes.find(
       (n) =>
         n.kind === 'bookmark' &&
-        (n.anchorMeta?.page ?? Number(n.anchorValue)) === currentPage
+        (item.type === 'epub'
+          ? (n.anchorMeta?.chapterIndex ?? -1) === currentPage - 1
+          : (n.anchorMeta?.page ?? Number(n.anchorValue)) === currentPage)
     );
-  }, [notes, currentPage]);
+  }, [notes, currentPage, item.type]);
 
   const toggleQuickBookmark = async () => {
-    if (existingPageBookmark && (item.type === 'pdf' || item.type === 'book-capture')) {
+    if (existingPageBookmark && (item.type === 'pdf' || item.type === 'book-capture' || item.type === 'epub')) {
       await db.notes.delete(existingPageBookmark.id);
-      showToast(`Removed bookmark p. ${currentPage}`);
+      showToast(
+        item.type === 'epub'
+          ? `Removed bookmark Ch. ${currentPage}`
+          : `Removed bookmark p. ${currentPage}`
+      );
       return;
     }
 
@@ -506,6 +618,8 @@ export function ReaderShell({
     const label =
       item.type === 'md' || item.type === 'html'
         ? `Bookmark · ${Math.round(scrollProgress * 100)}%`
+        : item.type === 'epub'
+        ? `Ch. ${currentPage}${currentChapterTitle ? ` · ${currentChapterTitle.slice(0, 24)}` : ''}`
         : `p. ${currentPage}`;
     await db.notes.put({
       id: createId('bm'),
@@ -515,6 +629,8 @@ export function ReaderShell({
       anchorValue: currentPage,
       anchorMeta: {
         page: currentPage,
+        chapterIndex: item.type === 'epub' ? currentPage - 1 : undefined,
+        chapterTitle: currentChapterTitle,
         scrollPercent: item.type === 'md' || item.type === 'html' ? scrollProgress : undefined,
       },
       contextLabel: label,
@@ -530,8 +646,12 @@ export function ReaderShell({
 
   const isReflowMode =
     item.type === 'md' ||
-    item.type === 'html' ||
+    item.type === 'epub' ||
+    (item.type === 'html' && !readerState.htmlAllowJs) ||
     (item.type === 'pdf' && readerState.epaperMode === 'reflow');
+
+  const isViewportContained =
+    item.type === 'html' || item.type === 'epub' || isCanvasMode;
 
   const adjustSize = (delta: number) => {
     if (isCanvasMode) {
@@ -550,6 +670,7 @@ export function ReaderShell({
   };
 
   const handleReaderClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (item.type === 'epub' || item.type === 'html') return;
     if (justClearedSelectionRef.current) {
       justClearedSelectionRef.current = false;
       return;
@@ -587,7 +708,6 @@ export function ReaderShell({
     };
 
     if (isCanvasMode && (readerState.canvasZoom || 1) > 1.02) {
-      // Avoid surprising page turns while panning a zoomed canvas; center tap toggles chrome
       scheduleChromeToggle();
       return;
     }
@@ -612,6 +732,7 @@ export function ReaderShell({
   };
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (item.type === 'epub' || item.type === 'html') return;
     if (e.touches.length > 1) {
       swipeStartRef.current = null;
       multiTouchSuppressUntilRef.current = Date.now() + 350;
@@ -629,6 +750,7 @@ export function ReaderShell({
   };
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (item.type === 'epub' || item.type === 'html') return;
     if (Date.now() < multiTouchSuppressUntilRef.current) {
       swipeStartRef.current = null;
       return;
@@ -684,7 +806,11 @@ export function ReaderShell({
     setSelectedDraft(null);
     window.getSelection()?.removeAllRanges();
     const iframe = document.querySelector<HTMLIFrameElement>('iframe');
-    iframe?.contentWindow?.getSelection()?.removeAllRanges();
+    try {
+      iframe?.contentWindow?.getSelection()?.removeAllRanges();
+    } catch {
+      iframe?.contentWindow?.postMessage({ type: 'inkly:clearSelection' }, '*');
+    }
   }, []);
 
   const saveQuickTextHighlight = useCallback(
@@ -703,6 +829,8 @@ export function ReaderShell({
         anchorValue: selectedDraft.quote,
         anchorMeta: {
           page: currentPage,
+          chapterIndex: item.type === 'epub' ? currentPage - 1 : undefined,
+          chapterTitle: currentChapterTitle,
           color,
           quote: selectedDraft.quote,
           prefix: selectedDraft.prefix,
@@ -719,7 +847,16 @@ export function ReaderShell({
       clearActiveTextSelection();
       showToast('Highlighted');
     },
-    [selectedDraft, item.id, item.type, currentPage, scrollProgress, clearActiveTextSelection, showToast]
+    [
+      selectedDraft,
+      item.id,
+      item.type,
+      currentPage,
+      currentChapterTitle,
+      scrollProgress,
+      clearActiveTextSelection,
+      showToast,
+    ]
   );
 
   const currentPrintedLabel =
@@ -730,6 +867,14 @@ export function ReaderShell({
   const pct =
     item.type === 'md' || item.type === 'html'
       ? Math.round(scrollProgress * 100)
+      : item.type === 'epub'
+      ? Math.round(
+          ((currentPage -
+            1 +
+            (epubSubProgress.total > 1 ? (epubSubProgress.sub - 1) / epubSubProgress.total : 0)) /
+            Math.max(1, totalPages)) *
+            100
+        )
       : Math.round((currentPage / Math.max(1, totalPages)) * 100);
 
   const zoom = readerState.canvasZoom || 1;
@@ -747,7 +892,11 @@ export function ReaderShell({
     [item.id, item.coverUri]
   );
 
-  const highlightPillBottom = miniPlayerActive ? 'bottom-28' : 'bottom-16';
+  const highlightPillBottom = miniPlayerActive
+    ? 'bottom-28'
+    : chromeVisible
+    ? 'bottom-16'
+    : 'bottom-6';
 
   const plainSearchText = useMemo(() => {
     if (item.type !== 'html') return docText;
@@ -755,30 +904,39 @@ export function ReaderShell({
     return doc.body.textContent || '';
   }, [item.type, docText]);
 
+  const headerSubtitle =
+    item.type === 'epub'
+      ? currentChapterTitle
+      : item.type === 'html'
+      ? readerState.htmlAllowJs
+        ? 'Interactive HTML · JS On'
+        : 'Clean Reader · JS Off'
+      : undefined;
+
   return (
     <div
       data-inkly-theme={readerState.theme}
-      className={`min-h-screen bg-[var(--inkly-bg)] text-[var(--inkly-ink)] transition-colors duration-200 ${
+      className={`${
+        isViewportContained ? 'h-[100dvh] flex flex-col overflow-hidden' : 'min-h-[100dvh] flex flex-col'
+      } bg-[var(--inkly-bg)] text-[var(--inkly-ink)] transition-colors duration-200 ${
         readerState.theme === 'kindle' ? 'epaper-grain' : ''
       }`}
     >
       <ReaderHeader
         title={item.title}
+        subtitle={headerSubtitle}
         itemType={item.type}
         theme={readerState.theme}
         chromeVisible={chromeVisible}
         isCanvasMode={isCanvasMode}
-        isReflowMode={isReflowMode}
-        zoom={zoom}
-        fontSize={readerState.fontSize}
-        fitMode={fitMode}
+        htmlAllowJs={readerState.htmlAllowJs}
+        pdfMode={readerState.epaperMode}
+        epubLayout={readerState.epubLayout}
         pinDropMode={pinDropMode}
         isBookmarked={Boolean(existingPageBookmark)}
         notesCount={notes.length}
         lockTouch={readerState.lockTouch}
         onBack={onBack}
-        onAdjustSize={adjustSize}
-        onToggleFit={() => patchState({ fitMode: fitMode === 'width' ? 'page' : 'width' })}
         onTogglePinDrop={() => {
           setHighlightPenMode(false);
           setPinDropMode((v) => !v);
@@ -794,6 +952,21 @@ export function ReaderShell({
         }}
         onToggleLockTouch={() => patchState({ lockTouch: !readerState.lockTouch })}
         onCycleTheme={cycleTheme}
+        onToggleHtmlJs={() => {
+          const next = !readerState.htmlAllowJs;
+          patchState({ htmlAllowJs: next });
+          showToast(next ? 'JavaScript On (Original HTML)' : 'Clean Reader (JS Off)');
+        }}
+        onTogglePdfMode={() => {
+          const next = readerState.epaperMode === 'canvas' ? 'reflow' : 'canvas';
+          patchState({ epaperMode: next });
+          showToast(next === 'canvas' ? 'E-Paper Canvas' : 'Smart Reflow');
+        }}
+        onToggleEpubLayout={() => {
+          const next = readerState.epubLayout === 'paginated' ? 'scrolled' : 'paginated';
+          patchState({ epubLayout: next });
+          showToast(next === 'paginated' ? 'Paginated Pages' : 'Continuous Scroll');
+        }}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -850,16 +1023,18 @@ export function ReaderShell({
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
-        className={`min-h-screen pt-12 ${
-          miniPlayerActive || scrubberOpen ? 'pb-28' : 'pb-14'
-        } flex flex-col items-center select-text`}
+        className={`${
+          isViewportContained
+            ? 'flex-1 min-h-0 w-full flex flex-col items-center overflow-hidden'
+            : `flex-1 w-full flex flex-col items-center ${miniPlayerActive ? 'pb-24' : 'pb-10'}`
+        } select-text`}
       >
         {loadingDoc ? (
           <div className="my-auto text-sm font-mono text-[var(--inkly-muted)]">
             Preparing e-paper surface...
           </div>
         ) : docError ? (
-          <div className="my-auto max-w-md p-6 border border-[var(--inkly-border)] bg-[var(--inkly-elevated)] rounded-xl text-center space-y-3">
+          <div className="my-auto max-w-md mx-4 p-6 border border-[var(--inkly-border)] bg-[var(--inkly-elevated)] rounded-xl text-center space-y-3">
             <p className="text-sm font-medium">{docError}</p>
             <button
               type="button"
@@ -871,7 +1046,6 @@ export function ReaderShell({
           </div>
         ) : (
           <>
-
             {item.type === 'md' && (
               <ReflowViewport
                 mode="md"
@@ -886,6 +1060,7 @@ export function ReaderShell({
                 initialScrollProgress={item.progress}
                 focusedNoteId={focusedNoteId}
                 scrollToElementId={scrollToElementId}
+                scrollToSearch={docSearchJump}
                 onFocusNote={(noteId) => {
                   setFocusedNoteId(noteId);
                   setPendingAnchor(null);
@@ -899,8 +1074,10 @@ export function ReaderShell({
 
             {item.type === 'html' && (
               <HtmlSandboxViewport
+                itemId={item.id}
                 rawHtml={docText}
                 title={item.title}
+                allowJs={readerState.htmlAllowJs ?? true}
                 notes={notes}
                 theme={readerState.theme}
                 fontFamily={readerState.fontFamily}
@@ -911,11 +1088,12 @@ export function ReaderShell({
                 initialScrollProgress={item.progress}
                 focusedNoteId={focusedNoteId}
                 scrollToElementId={scrollToElementId}
+                scrollToSearch={docSearchJump}
                 lockTouch={readerState.lockTouch}
                 onTocExtracted={setDocToc}
-                onScrollProgress={(pct) => {
+                onScrollProgress={(p) => {
                   docReadyForProgressRef.current = true;
-                  setScrollProgress(pct);
+                  setScrollProgress(p);
                 }}
                 onTextSelected={setSelectedDraft}
                 onFocusNote={(noteId) => {
@@ -928,6 +1106,43 @@ export function ReaderShell({
               />
             )}
 
+            {item.type === 'epub' && epubBook && (
+              <EpubViewport
+                book={epubBook}
+                chapterIndex={currentPage - 1}
+                notes={notes}
+                theme={readerState.theme}
+                fontFamily={readerState.fontFamily}
+                fontSize={readerState.fontSize}
+                lineHeight={readerState.lineHeight}
+                columnWidthCh={readerState.columnWidthCh}
+                marginPx={readerState.marginPx}
+                layout={readerState.epubLayout || 'paginated'}
+                publisherStyles={readerState.epubPublisherStyles ?? false}
+                initialSubPageRatio={epubStartRatio}
+                jumpFragment={epubJumpFragment}
+                jumpSearch={epubJumpSearch}
+                focusedNoteId={focusedNoteId}
+                lockTouch={readerState.lockTouch}
+                onChangeChapter={(nextChIdx, startAtEnd) => {
+                  setEpubStartRatio(startAtEnd ? 1 : 0);
+                  setCurrentPage(clamp(nextChIdx + 1, 1, epubBook.spine.length));
+                }}
+                onSubPageProgress={(sub, total) =>
+                  setEpubSubProgress((prev) =>
+                    prev.sub === sub && prev.total === total ? prev : { sub, total }
+                  )
+                }
+                onTextSelected={setSelectedDraft}
+                onFocusNote={(noteId) => {
+                  setFocusedNoteId(noteId);
+                  setPendingAnchor(null);
+                  setNoteSheetOpen(true);
+                }}
+                onToggleChrome={() => setChromeVisible((v) => !v)}
+              />
+            )}
+
             {item.type === 'pdf' && readerState.epaperMode === 'reflow' && (
               <ReflowViewport
                 mode="pdf-reflow"
@@ -935,6 +1150,7 @@ export function ReaderShell({
                 hasBrokenUnicode={reflowBrokenUnicode}
                 pageNotes={pageReflowNotes}
                 currentPage={currentPage}
+                totalPages={totalPages}
                 fontFamily={readerState.fontFamily}
                 fontSize={readerState.fontSize}
                 lineHeight={readerState.lineHeight}
@@ -946,6 +1162,7 @@ export function ReaderShell({
                   setPendingAnchor(null);
                   setNoteSheetOpen(true);
                 }}
+                onTurnPage={turnPage}
                 onSwitchToCanvas={() => patchState({ epaperMode: 'canvas' })}
               />
             )}
@@ -1063,6 +1280,8 @@ export function ReaderShell({
                   anchorValue: selectedDraft.quote,
                   anchorMeta: {
                     page: currentPage,
+                    chapterIndex: item.type === 'epub' ? currentPage - 1 : undefined,
+                    chapterTitle: currentChapterTitle,
                     color: activeHighlightColor,
                     quote: selectedDraft.quote,
                     prefix: selectedDraft.prefix,
@@ -1089,23 +1308,23 @@ export function ReaderShell({
 
       {/* Toast confirmation */}
       {toast && (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 text-xs font-mono bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-full shadow-lg">
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 text-xs font-mono bg-[var(--inkly-ink)] text-[var(--inkly-bg)] rounded-full shadow-lg pointer-events-none">
           {toast}
         </div>
       )}
 
-      {/* Page Scrubber Popover */}
-      {scrubberOpen && (item.type === 'pdf' || item.type === 'book-capture') && (
+      {/* Mobile Page Scrubber Popover */}
+      {scrubberOpen && (item.type === 'pdf' || item.type === 'book-capture' || item.type === 'epub') && (
         <div
           data-no-tap="true"
           className={`fixed ${
-            miniPlayerActive ? 'bottom-28' : 'bottom-12'
+            miniPlayerActive ? 'bottom-28' : 'bottom-14'
           } left-4 right-4 max-w-lg mx-auto z-40 border border-[var(--inkly-border)] bg-[var(--inkly-elevated)] text-[var(--inkly-ink)] rounded-xl px-4 py-3 shadow-lg`}
         >
           <div className="flex items-center justify-between text-[11px] font-mono mb-1.5">
-            <span>Jump to page</span>
-            <span className="tabular-nums">
-              p. {currentPage} / {totalPages}
+            <span className="truncate">{currentChapterTitle || 'Jump to page'}</span>
+            <span className="tabular-nums shrink-0 ml-2">
+              {item.type === 'epub' ? 'Ch.' : 'p.'} {currentPage} / {totalPages}
             </span>
           </div>
           <input
@@ -1114,6 +1333,7 @@ export function ReaderShell({
             max={totalPages}
             value={currentPage}
             onChange={(e) => {
+              setEpubStartRatio(0);
               setCurrentPage(parseInt(e.target.value, 10));
               window.scrollTo({ top: 0 });
             }}
@@ -1127,9 +1347,11 @@ export function ReaderShell({
         currentPage={currentPage}
         totalPages={totalPages}
         printedPageLabel={currentPrintedLabel}
+        chapterTitle={currentChapterTitle}
         pct={pct}
         isCanvasMode={isCanvasMode}
         isReflowMode={isReflowMode}
+        isInteractiveHtml={item.type === 'html' && (readerState.htmlAllowJs ?? true)}
         zoom={zoom}
         fontSize={readerState.fontSize}
         fitMode={fitMode}
@@ -1140,6 +1362,7 @@ export function ReaderShell({
         highlightPenMode={highlightPenMode}
         onTurnPage={turnPage}
         onJumpToPage={(page) => {
+          setEpubStartRatio(0);
           setCurrentPage(page);
           window.scrollTo({ top: 0 });
         }}
@@ -1158,6 +1381,10 @@ export function ReaderShell({
           setHighlightPenMode((v) => !v);
         }}
         onShowChrome={() => setChromeVisible(true)}
+        onHideChrome={() => {
+          setScrubberOpen(false);
+          setChromeVisible(false);
+        }}
       />
 
       <ReaderSettingsSheet
@@ -1175,15 +1402,32 @@ export function ReaderShell({
         itemType={item.type}
         pdfDoc={pdfDocRef.current}
         pdfToc={pdfToc}
+        epubBook={epubBook}
+        epubToc={epubBook?.toc ?? []}
         docToc={activeToc}
         plainSearchText={plainSearchText}
         onJumpToPage={(page) => {
           setCurrentPage(clamp(page, 1, totalPages));
           window.scrollTo({ top: 0 });
         }}
+        onJumpToEpubTarget={(chapterIdx, fragmentId) => {
+          setEpubStartRatio(0);
+          setCurrentPage(clamp(chapterIdx + 1, 1, totalPages));
+          if (fragmentId) {
+            setEpubJumpFragment({ id: fragmentId, nonce: Date.now() });
+          }
+        }}
+        onJumpToEpubSearch={(chapterIdx, q, matchInChapter) => {
+          setEpubStartRatio(0);
+          setCurrentPage(clamp(chapterIdx + 1, 1, totalPages));
+          setEpubJumpSearch({ query: q, occurrence: matchInChapter, nonce: Date.now() });
+        }}
         onJumpToElementId={(id) => {
           setScrollToElementId(null);
           requestAnimationFrame(() => setScrollToElementId(id));
+        }}
+        onJumpToDocSearch={(q, occ) => {
+          setDocSearchJump({ query: q, occurrence: occ, nonce: Date.now() });
         }}
         onClose={() => setTocSearchOpen(false)}
       />
@@ -1193,28 +1437,46 @@ export function ReaderShell({
         item={item}
         notes={notes}
         currentPage={currentPage}
+        chapterTitle={currentChapterTitle}
         pendingAnchor={pendingAnchor}
         focusedNoteId={focusedNoteId}
         isCanvasMode={isCanvasMode}
         onClearPending={() => setPendingAnchor(null)}
         onRequestDropPin={() => setPinDropMode(true)}
         onJumpToNote={(note) => {
-          const targetPage =
-            note.anchorMeta?.page ?? (note.anchorType === 'page' ? Number(note.anchorValue) : undefined);
-          if (targetPage && !Number.isNaN(targetPage) && (item.type === 'pdf' || item.type === 'book-capture')) {
-            setCurrentPage(clamp(targetPage, 1, totalPages));
-            if (note.anchorMeta?.spreadSide) {
-              patchState({ spreadSide: note.anchorMeta.spreadSide });
-            }
-            window.scrollTo({ top: 0 });
-          } else if (
-            (item.type === 'md' || item.type === 'html') &&
-            note.anchorMeta?.scrollPercent !== undefined &&
-            note.anchorType === 'page'
-          ) {
-            const max = document.documentElement.scrollHeight - window.innerHeight;
-            if (max > 10) {
-              window.scrollTo({ top: Math.round(note.anchorMeta.scrollPercent * max), behavior: 'smooth' });
+          if (item.type === 'epub') {
+            const targetCh =
+              note.anchorMeta?.chapterIndex !== undefined
+                ? note.anchorMeta.chapterIndex + 1
+                : Number(note.anchorValue) || 1;
+            setEpubStartRatio(0);
+            setCurrentPage(clamp(targetCh, 1, totalPages));
+          } else {
+            const targetPage =
+              note.anchorMeta?.page ??
+              (note.anchorType === 'page' ? Number(note.anchorValue) : undefined);
+            if (
+              targetPage &&
+              !Number.isNaN(targetPage) &&
+              (item.type === 'pdf' || item.type === 'book-capture')
+            ) {
+              setCurrentPage(clamp(targetPage, 1, totalPages));
+              if (note.anchorMeta?.spreadSide) {
+                patchState({ spreadSide: note.anchorMeta.spreadSide });
+              }
+              window.scrollTo({ top: 0 });
+            } else if (
+              (item.type === 'md' || item.type === 'html') &&
+              note.anchorMeta?.scrollPercent !== undefined &&
+              note.anchorType === 'page'
+            ) {
+              const max = document.documentElement.scrollHeight - window.innerHeight;
+              if (max > 10) {
+                window.scrollTo({
+                  top: Math.round(note.anchorMeta.scrollPercent * max),
+                  behavior: 'smooth',
+                });
+              }
             }
           }
           setFocusedNoteId(null);

@@ -1,8 +1,9 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { db, DEFAULT_READER_STATE, type LibraryItem, type Note } from '../db/schema';
+import { db, DEFAULT_READER_STATE, type LibraryItem, type Note, type WishlistItem } from '../db/schema';
 import { LibraryShelf } from '../components/library/LibraryShelf';
+import { WishlistView } from '../components/library/WishlistView';
 import { GlobalNotebook } from '../components/notes/GlobalNotebook';
 import { NoteSheet } from '../components/notes/NoteSheet';
 import { ReaderSettingsSheet } from '../components/reader/ReaderSettingsSheet';
@@ -187,5 +188,48 @@ describe('UI Component Flows', () => {
 
     await user.click(screen.getByRole('button', { name: 'Reset' }));
     expect(onChange).toHaveBeenCalledWith({ ...DEFAULT_READER_STATE });
+  });
+
+  it('supports HTML JS toggle in ReaderSettingsSheet and WishlistView filtering + acquire', async () => {
+    const user = userEvent.setup();
+    const onHtmlChange = vi.fn();
+    render(
+      <ReaderSettingsSheet
+        isOpen={true}
+        itemType="html"
+        state={{ ...DEFAULT_READER_STATE, itemId: 'html_1', htmlAllowJs: true }}
+        wakeActive={false}
+        onChange={onHtmlChange}
+        onClose={vi.fn()}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: 'Clean Reader' }));
+    expect(onHtmlChange).toHaveBeenCalledWith({ htmlAllowJs: false });
+
+    const wishlistItems: WishlistItem[] = [
+      {
+        id: 'w1',
+        title: 'Godel Escher Bach',
+        author: 'Douglas Hofstadter',
+        format: 'epub',
+        priority: 'high',
+        tags: ['Philosophy'],
+        notes: 'Classic on recursion',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const onAcquire = vi.fn();
+    render(
+      <WishlistView
+        items={wishlistItems}
+        onOpenAddModal={vi.fn()}
+        onEditItem={vi.fn()}
+        onAcquireToLibrary={onAcquire}
+      />
+    );
+    expect(screen.getByText('Godel Escher Bach')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Add to Library' }));
+    expect(onAcquire).toHaveBeenCalledWith(wishlistItems[0]);
   });
 });

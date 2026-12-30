@@ -289,6 +289,95 @@ export async function saveCanvasCoverThumbnail(
   }
 }
 
+/**
+ * Scales and stores an image Blob (e.g., extracted EPUB cover) as a lightweight thumbnail.
+ */
+export async function saveImageBlobCoverThumbnail(
+  itemId: string,
+  coverBlob: Blob,
+  maxWidth = 320
+): Promise<string | undefined> {
+  const url = URL.createObjectURL(coverBlob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Invalid cover image'));
+      el.src = url;
+    });
+    const scale = Math.min(1, maxWidth / Math.max(1, img.naturalWidth));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return await saveBinaryFile(itemId, `cover_${itemId}`, coverBlob, coverBlob.type);
+    ctx.drawImage(img, 0, 0, w, h);
+    const thumbUri = await saveCanvasCoverThumbnail(itemId, canvas, maxWidth);
+    if (thumbUri) return thumbUri;
+    return await saveBinaryFile(itemId, `cover_${itemId}`, coverBlob, coverBlob.type);
+  } catch {
+    return await saveBinaryFile(itemId, `cover_${itemId}`, coverBlob, coverBlob.type).catch(
+      () => undefined
+    );
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export interface LibraryStorageStats {
+  totalTrackedBytes: number;
+  byType: Record<string, { count: number; bytes: number }>;
+  backend: 'native' | 'opfs' | 'indexeddb';
+  quotaEstimate?: { usage: number; quota: number };
+  missingCount: number;
+}
+
+export async function getLibraryStorageStats(): Promise<LibraryStorageStats> {
+  const items = await db.items.toArray();
+  const byType: Record<string, { count: number; bytes: number }> = {};
+  let totalTrackedBytes = 0;
+  let missingCount = 0;
+
+  for (const it of items) {
+    const bytes = it.fileSize || 0;
+    totalTrackedBytes += bytes;
+    if (it.missingBinary) missingCount += 1;
+    const bucket = byType[it.type] ?? { count: 0, bytes: 0 };
+    bucket.count += 1;
+    bucket.bytes += bytes;
+    byType[it.type] = bucket;
+  }
+
+  let backend: LibraryStorageStats['backend'] = 'indexeddb';
+  if (Capacitor.isNativePlatform()) {
+    backend = 'native';
+  } else if (await canWriteOpfs()) {
+    backend = 'opfs';
+  }
+
+  let quotaEstimate: LibraryStorageStats['quotaEstimate'];
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate();
+      if (typeof est.usage === 'number' && typeof est.quota === 'number' && est.quota > 0) {
+        quotaEstimate = { usage: est.usage, quota: est.quota };
+      }
+    }
+  } catch {
+    // Ignore unsupported estimate environments
+  }
+
+  return {
+    totalTrackedBytes,
+    byType,
+    backend,
+    quotaEstimate,
+    missingCount,
+  };
+}
+
 export async function triggerExportDownload(filename: string, blob: Blob): Promise<string | null> {
   if (Capacitor.isNativePlatform()) {
     const safeName = filename.replace(/[/\\?%*:|"<>]/g, '_');

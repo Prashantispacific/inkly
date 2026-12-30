@@ -16,9 +16,11 @@ interface ReaderFooterProps {
   currentPage: number;
   totalPages: number;
   printedPageLabel?: string;
+  chapterTitle?: string;
   pct: number;
   isCanvasMode: boolean;
   isReflowMode: boolean;
+  isInteractiveHtml?: boolean;
   zoom: number;
   fontSize: number;
   fitMode: 'width' | 'page';
@@ -36,6 +38,7 @@ interface ReaderFooterProps {
   onToggleSpreadSide: () => void;
   onToggleScrubber: () => void;
   onShowChrome: () => void;
+  onHideChrome?: () => void;
 }
 
 export function ReaderFooter({
@@ -43,9 +46,11 @@ export function ReaderFooter({
   currentPage,
   totalPages,
   printedPageLabel,
+  chapterTitle,
   pct,
   isCanvasMode,
   isReflowMode,
+  isInteractiveHtml = false,
   zoom,
   fontSize,
   fitMode,
@@ -63,11 +68,13 @@ export function ReaderFooter({
   onToggleSpreadSide,
   onToggleScrubber,
   onShowChrome,
+  onHideChrome,
 }: ReaderFooterProps) {
   const [pageJumpOpen, setPageJumpOpen] = useState(false);
   const [pageJumpDraft, setPageJumpDraft] = useState('');
 
-  const isPaged = itemType === 'pdf' || itemType === 'book-capture';
+  const isPaged = itemType === 'pdf' || itemType === 'book-capture' || itemType === 'epub';
+  const unitPrefix = itemType === 'epub' ? 'Ch.' : 'p.';
 
   return (
     <>
@@ -77,18 +84,18 @@ export function ReaderFooter({
           onClick={onShowChrome}
           data-no-tap="true"
           aria-label="Show reading controls"
-          className="fixed bottom-2.5 right-2.5 z-30 px-2.5 py-1 text-[10px] font-mono tabular-nums rounded-full bg-[var(--inkly-elevated)]/85 text-[var(--inkly-muted)] border border-[var(--inkly-border)] shadow-sm backdrop-blur opacity-65 hover:opacity-100"
+          className="fixed bottom-2.5 right-2.5 z-30 px-2.5 py-1 text-[10px] font-mono tabular-nums rounded-full bg-[var(--inkly-elevated)]/88 text-[var(--inkly-muted)] border border-[var(--inkly-border)] shadow-sm backdrop-blur opacity-70 hover:opacity-100"
         >
-          {isPaged ? `p. ${currentPage} / ${totalPages}` : `${pct}%`}
+          {isPaged ? `${unitPrefix} ${currentPage} / ${totalPages} · ${pct}%` : `${pct}%`}
         </button>
       )}
 
       <footer
         aria-hidden={!chromeVisible}
-        className={`fixed bottom-0 inset-x-0 z-30 border-t border-[var(--inkly-border)] bg-[var(--inkly-elevated)]/95 text-[var(--inkly-ink)] backdrop-blur transition-all duration-200 ${
+        className={`w-full shrink-0 z-30 border-[var(--inkly-border)] bg-[var(--inkly-elevated)]/95 text-[var(--inkly-ink)] backdrop-blur transition-all duration-200 overflow-hidden ${
           chromeVisible
-            ? 'translate-y-0 opacity-100'
-            : 'translate-y-full opacity-0 pointer-events-none'
+            ? 'h-12 border-t opacity-100'
+            : 'h-0 border-t-0 opacity-0 pointer-events-none'
         }`}
       >
         {/* Subtle hairline reading progress */}
@@ -99,8 +106,8 @@ export function ReaderFooter({
           />
         </div>
 
-        <div className="px-2 sm:px-4 h-11 flex items-center justify-between gap-1.5 text-[11px] font-mono tabular-nums">
-          <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
+        <div className="px-2 sm:px-4 h-[46px] flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+          <div className="flex items-center gap-1 min-w-0">
             {isPaged ? (
               <>
                 <button
@@ -109,7 +116,7 @@ export function ReaderFooter({
                   disabled={currentPage <= 1 && (!splitSpread || spreadSide === 'left')}
                   onClick={() => onTurnPage(-1)}
                   className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-[var(--inkly-surface)] disabled:opacity-30 shrink-0"
-                  title="Previous page"
+                  title={itemType === 'epub' ? 'Previous chapter' : 'Previous page'}
                   aria-label="Previous page"
                 >
                   <ChevronLeft className="w-4 h-4" />
@@ -127,7 +134,7 @@ export function ReaderFooter({
                     }}
                     className="inline-flex items-center gap-1"
                   >
-                    <span>p.</span>
+                    <span>{unitPrefix}</span>
                     <input
                       type="number"
                       min={1}
@@ -137,7 +144,7 @@ export function ReaderFooter({
                       onChange={(e) => setPageJumpDraft(e.target.value)}
                       onBlur={() => setPageJumpOpen(false)}
                       aria-label="Jump to page number"
-                      className="w-12 px-1 py-0.5 text-center rounded border border-[var(--inkly-border)] bg-[var(--inkly-surface)] focus:outline-none"
+                      className="w-12 h-7 px-1 text-center rounded border border-[var(--inkly-border)] bg-[var(--inkly-surface)] focus:outline-none"
                     />
                     <span>/ {totalPages}</span>
                   </form>
@@ -149,10 +156,10 @@ export function ReaderFooter({
                       setPageJumpDraft(String(currentPage));
                       setPageJumpOpen(true);
                     }}
-                    title="Tap to enter page number"
-                    className="px-1.5 py-1 rounded-lg hover:bg-[var(--inkly-surface)] truncate"
+                    title="Tap to enter number"
+                    className="h-8 px-2 rounded-lg hover:bg-[var(--inkly-surface)] truncate flex items-center"
                   >
-                    p. {currentPage} / {totalPages}
+                    {unitPrefix} {currentPage} / {totalPages}
                     {printedPageLabel ? ` (${printedPageLabel})` : ''}
                   </button>
                 )}
@@ -163,7 +170,7 @@ export function ReaderFooter({
                     id="reader-spread-side-btn"
                     onClick={onToggleSpreadSide}
                     title="Switch spread half"
-                    className="px-1.5 py-0.5 rounded border border-[var(--inkly-border)] bg-[var(--inkly-surface)] hover:border-[var(--inkly-ink)] shrink-0"
+                    className="h-7 px-2 rounded border border-[var(--inkly-border)] bg-[var(--inkly-surface)] hover:border-[var(--inkly-ink)] shrink-0"
                   >
                     {spreadSide === 'left' ? 'L' : 'R'}
                   </button>
@@ -175,7 +182,7 @@ export function ReaderFooter({
                   disabled={currentPage >= totalPages && (!splitSpread || spreadSide === 'right')}
                   onClick={() => onTurnPage(1)}
                   className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-[var(--inkly-surface)] disabled:opacity-30 shrink-0"
-                  title="Next page"
+                  title={itemType === 'epub' ? 'Next chapter' : 'Next page'}
                   aria-label="Next page"
                 >
                   <ChevronRight className="w-4 h-4" />
@@ -188,7 +195,7 @@ export function ReaderFooter({
                     onClick={onToggleScrubber}
                     title="Page scrubber"
                     aria-label="Page scrubber"
-                    className={`w-7 h-7 flex items-center justify-center rounded-lg shrink-0 ${
+                    className={`md:hidden w-8 h-8 flex items-center justify-center rounded-lg shrink-0 ${
                       scrubberOpen ? 'bg-[var(--inkly-surface)]' : 'hover:bg-[var(--inkly-surface)]'
                     }`}
                   >
@@ -197,12 +204,33 @@ export function ReaderFooter({
                 )}
               </>
             ) : (
-              <span className="px-1.5">{pct}% read</span>
+              <span className="px-2">{pct}% read</span>
             )}
           </div>
 
-          {/* Right Thumb Controls: Highlighter Pen, Zoom / Fit or Text Size */}
-          <div className="flex items-center gap-1 shrink-0">
+          {/* Inline Desktop Scrubber Track (Apple Books / Foliate style) */}
+          {isPaged && totalPages > 2 && (
+            <div className="hidden md:flex items-center gap-2.5 flex-1 max-w-md mx-2">
+              {chapterTitle && (
+                <span className="text-[10px] text-[var(--inkly-muted)] truncate max-w-[140px]">
+                  {chapterTitle}
+                </span>
+              )}
+              <input
+                type="range"
+                aria-label="Reading progress scrubber"
+                min={1}
+                max={totalPages}
+                value={currentPage}
+                onChange={(e) => onJumpToPage(parseInt(e.target.value, 10))}
+                className="w-full accent-[var(--inkly-accent)] cursor-pointer h-1"
+              />
+              <span className="text-[10px] text-[var(--inkly-muted)] shrink-0">{pct}%</span>
+            </div>
+          )}
+
+          {/* Uniform h-8 Right Thumb Controls: Highlighter Pen, Zoom / Fit or Text Size */}
+          <div className="flex items-center gap-1.5 shrink-0">
             {isCanvasMode && (
               <>
                 {onToggleHighlightPen && (
@@ -212,7 +240,7 @@ export function ReaderFooter({
                     onClick={onToggleHighlightPen}
                     title={highlightPenMode ? 'Exit highlighter pen' : 'Highlighter pen (drag to highlight)'}
                     aria-label="Highlighter pen"
-                    className={`w-7 h-7 flex items-center justify-center rounded-lg border border-[var(--inkly-border)] ${
+                    className={`w-8 h-8 flex items-center justify-center rounded-lg border border-[var(--inkly-border)] ${
                       highlightPenMode
                         ? 'bg-[var(--inkly-accent)] text-[var(--inkly-bg)] border-[var(--inkly-accent)]'
                         : 'hover:bg-[var(--inkly-surface)]'
@@ -222,14 +250,14 @@ export function ReaderFooter({
                   </button>
                 )}
 
-                <div className="inkly-pill-group inline-flex items-center overflow-hidden">
+                <div className="inkly-pill-group h-8 inline-flex items-center overflow-hidden">
                   <button
                     type="button"
                     id="reader-footer-zoom-out"
                     onClick={() => onAdjustSize(-1)}
                     aria-label="Zoom out"
                     title="Zoom out"
-                    className="w-7 h-7 flex items-center justify-center hover:bg-[var(--inkly-surface)]"
+                    className="w-7 h-full flex items-center justify-center hover:bg-[var(--inkly-surface)]"
                   >
                     <Minus className="w-3 h-3" />
                   </button>
@@ -239,7 +267,7 @@ export function ReaderFooter({
                     onClick={onResetZoom}
                     title={Math.abs(zoom - 1) > 0.02 ? 'Reset zoom to 100%' : 'Current zoom'}
                     aria-label={`Zoom ${Math.round(zoom * 100)}%`}
-                    className={`px-1.5 h-7 text-[11px] border-x border-[var(--inkly-border)] ${
+                    className={`px-1.5 h-full text-[11px] border-x border-[var(--inkly-border)] ${
                       Math.abs(zoom - 1) > 0.02
                         ? 'text-[var(--inkly-accent)] font-semibold'
                         : 'text-[var(--inkly-muted)]'
@@ -253,7 +281,7 @@ export function ReaderFooter({
                     onClick={() => onAdjustSize(1)}
                     aria-label="Zoom in"
                     title="Zoom in"
-                    className="w-7 h-7 flex items-center justify-center hover:bg-[var(--inkly-surface)]"
+                    className="w-7 h-full flex items-center justify-center hover:bg-[var(--inkly-surface)]"
                   >
                     <Plus className="w-3 h-3" />
                   </button>
@@ -265,7 +293,7 @@ export function ReaderFooter({
                   onClick={onToggleFit}
                   title={fitMode === 'width' ? 'Fit whole page to screen' : 'Fit page to width'}
                   aria-label={fitMode === 'width' ? 'Fit whole page' : 'Fit width'}
-                  className={`h-7 px-2 inline-flex items-center gap-1 rounded-lg border border-[var(--inkly-border)] ${
+                  className={`h-8 px-2 inline-flex items-center gap-1 rounded-lg border border-[var(--inkly-border)] ${
                     fitMode === 'page'
                       ? 'bg-[var(--inkly-ink)] text-[var(--inkly-bg)]'
                       : 'hover:bg-[var(--inkly-surface)]'
@@ -278,13 +306,13 @@ export function ReaderFooter({
             )}
 
             {isReflowMode && (
-              <div className="inkly-pill-group inline-flex items-center overflow-hidden">
+              <div className="inkly-pill-group h-8 inline-flex items-center overflow-hidden">
                 <button
                   type="button"
                   id="reader-footer-font-down"
                   onClick={() => onAdjustSize(-1)}
                   aria-label="Smaller text"
-                  className="px-2 h-7 hover:bg-[var(--inkly-surface)]"
+                  className="px-2 h-full hover:bg-[var(--inkly-surface)]"
                 >
                   A-
                 </button>
@@ -296,11 +324,25 @@ export function ReaderFooter({
                   id="reader-footer-font-up"
                   onClick={() => onAdjustSize(1)}
                   aria-label="Larger text"
-                  className="px-2 h-7 hover:bg-[var(--inkly-surface)]"
+                  className="px-2 h-full hover:bg-[var(--inkly-surface)]"
                 >
                   A+
                 </button>
               </div>
+            )}
+
+            {isInteractiveHtml && onHideChrome && (
+              <button
+                type="button"
+                id="reader-footer-fullscreen-btn"
+                onClick={onHideChrome}
+                title="Hide reading bars for full-screen view"
+                aria-label="Hide reading bars"
+                className="h-8 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-[var(--inkly-border)] hover:bg-[var(--inkly-surface)] text-[var(--inkly-muted)] hover:text-[var(--inkly-ink)]"
+              >
+                <Maximize2 className="w-3 h-3" />
+                <span>Full View</span>
+              </button>
             )}
           </div>
         </div>

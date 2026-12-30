@@ -12,7 +12,7 @@ import {
   saveBinaryFile,
 } from './storageService';
 
-const SEED_VERSION = 5;
+const SEED_VERSION = 6;
 const LEGACY_SEED_KEY = 'inkly_seeded_v3';
 
 const LEGACY_DUMMY_ITEM_IDS = [
@@ -79,6 +79,9 @@ const CURATED_BOOKS: CuratedBookSpec[] = [
     fileKey: 'file_html_russell',
     tags: ['Philosophy', 'Classics'],
     totalUnits: 1,
+    readerDefaults: {
+      htmlAllowJs: false,
+    },
   },
   {
     id: 'book_physics_einstein',
@@ -90,6 +93,9 @@ const CURATED_BOOKS: CuratedBookSpec[] = [
     fileKey: 'file_html_einstein',
     tags: ['Physics', 'Cosmology'],
     totalUnits: 1,
+    readerDefaults: {
+      htmlAllowJs: false,
+    },
   },
   {
     id: 'book_communism_primer',
@@ -101,6 +107,9 @@ const CURATED_BOOKS: CuratedBookSpec[] = [
     fileKey: 'file_html_communism_primer',
     tags: ['Political Theory', 'History'],
     totalUnits: 1,
+    readerDefaults: {
+      htmlAllowJs: false,
+    },
   },
   {
     id: 'book_communist_manifesto',
@@ -112,6 +121,9 @@ const CURATED_BOOKS: CuratedBookSpec[] = [
     fileKey: 'file_html_manifesto',
     tags: ['Political Theory', 'Classics'],
     totalUnits: 1,
+    readerDefaults: {
+      htmlAllowJs: false,
+    },
   },
   {
     id: 'book_meditations_aurelius',
@@ -123,6 +135,9 @@ const CURATED_BOOKS: CuratedBookSpec[] = [
     fileKey: 'file_html_meditations',
     tags: ['Philosophy', 'Classics'],
     totalUnits: 1,
+    readerDefaults: {
+      htmlAllowJs: false,
+    },
   },
 ];
 
